@@ -10,6 +10,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - name: Checkout
@@ -32,7 +33,6 @@ jobs:
           echo "$SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
           echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
 
-          "$SDKMANAGER" --version
           "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Setup Gradle
@@ -41,10 +41,27 @@ jobs:
           gradle-version: '8.9'
 
       - name: Build APK
-        run: gradle assembleDebug --stacktrace
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4; do
+            echo "Build attempt: $attempt"
+
+            if gradle assembleDebug --no-daemon --max-workers=2 --console=plain; then
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 4 ]; then
+              echo "Waiting before retry..."
+              sleep $((attempt * 60))
+            fi
+          done
+
+          exit 1
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: Neo-IPTV-APK
           path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
