@@ -119,6 +119,7 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy { getSharedPreferences("neo_v2", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private val images = Executors.newFixedThreadPool(3)
+    private val pendingImages = mutableMapOf<String, MutableList<java.lang.ref.WeakReference<ImageView>>>()
     private val cacheImages = object : LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap) = value.byteCount
     }
@@ -135,6 +136,12 @@ class MainActivity : AppCompatActivity() {
     private var lastPositionSave = 0L
     private var source: Source? = null
     private var page = Page.HOME
+    private var homeHeroIndex = 0
+    private var homeHeroTask: Runnable? = null
+    private var homeLoadJob: Job? = null
+    private var homeScroll: ScrollView? = null
+    private var renderedPage: Page? = null
+    private var renderedGeneration = -1L
     private var series: Media? = null
     private var episodes = emptyList<Media>()
     // Keep the open library page when visiting settings from the header.
@@ -289,8 +296,110 @@ class MainActivity : AppCompatActivity() {
         parent.addView(view, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(margin) })
     }
 
+    private fun navItem(destination: Page, mobile: Boolean): View {
+        val selected = page == destination
+        val color = if (selected) LAVENDER else MUTED
+        val label = if (mobile) when (destination) {
+            Page.HOME -> "Ana"
+            Page.LIVE -> "TV"
+            Page.MOVIES -> "Film"
+            Page.SERIES -> "Dizi"
+            Page.PROFILES -> "Profil"
+            else -> destination.label
+        } else if (destination == Page.FAVORITES) "Listem" else destination.label
+        val item = LinearLayout(this).apply {
+            orientation = if (mobile) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            gravity = if (mobile) Gravity.CENTER else Gravity.CENTER_VERTICAL
+            setPadding(dp(if (mobile) 2 else 10), dp(6), dp(if (mobile) 2 else 8), dp(6))
+            minimumHeight = dp(if (mobile) 54 else 43)
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), shape(PANEL2, 10, LAVENDER))
+                addState(intArrayOf(android.R.attr.state_pressed), shape(PANEL2, 10))
+                addState(intArrayOf(), if (selected) shape(PANEL2, 10) else shape(Color.TRANSPARENT, 10))
+            }
+            isFocusable = true; isClickable = true; isSelected = selected
+            tag = "focus:nav:$destination"
+            contentDescription = destination.label
+            setOnClickListener { go(destination) }
+        }
+        val icon = DashboardIcon(destination, color)
+        item.addView(icon, LinearLayout.LayoutParams(dp(if (mobile) 22 else 23), dp(if (mobile) 22 else 23)).apply {
+            if (mobile) bottomMargin = dp(2) else marginEnd = dp(8)
+        })
+        item.addView(txt(label, if (mobile) 11 else 15, if (selected) LAVENDER else WHITE, selected).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = if (mobile) Gravity.CENTER else Gravity.CENTER_VERTICAL
+        }, LinearLayout.LayoutParams(if (mobile) -1 else 0, -2, if (mobile) 0f else 1f))
+        return item
+    }
+
+    // Small original line icons, drawn locally; no outside assets needed.
+    private inner class DashboardIcon(private val destination: Page, tint: Int) : View(this@MainActivity) {
+        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = tint; style = android.graphics.Paint.Style.STROKE
+            strokeWidth = 1.7f; strokeJoin = android.graphics.Paint.Join.ROUND
+            strokeCap = android.graphics.Paint.Cap.ROUND
+        }
+        override fun onDraw(canvas: android.graphics.Canvas) {
+            super.onDraw(canvas)
+            val s = minOf(width, height) / 24f
+            canvas.save()
+            canvas.translate((width - 24f * s) / 2f, (height - 24f * s) / 2f)
+            canvas.scale(s, s)
+            fun path(vararg values: Float) {
+                val p = android.graphics.Path()
+                p.moveTo(values[0], values[1])
+                for (i in 2 until values.size step 2) p.lineTo(values[i], values[i + 1])
+                canvas.drawPath(p, paint)
+            }
+            fun box(l: Float,t: Float,r: Float,b: Float) {
+                canvas.drawRoundRect(l,t,r,b,2f,2f,paint)
+            }
+            when (destination) {
+                Page.HOME -> {
+                    path(2f,11f,12f,3f,22f,11f)
+                    path(5f,10f,5f,21f,10f,21f,10f,15f,14f,15f,14f,21f,19f,21f,19f,10f)
+                }
+                Page.LIVE -> { box(3f,5f,21f,18f); path(8f,21f,16f,21f); path(12f,18f,12f,21f) }
+                Page.MOVIES -> {
+                    canvas.drawCircle(12f,12f,9f,paint)
+                    path(10f,8f,16f,12f,10f,16f,10f,8f)
+                }
+                Page.SERIES -> {
+                    box(3f,8f,21f,21f); path(3f,8f,6f,3f,21f,3f,18f,8f)
+                    path(8f,3f,11f,8f); path(14f,3f,17f,8f)
+                }
+                Page.FAVORITES -> { path(6f,3f,18f,3f,18f,21f,12f,17f,6f,21f,6f,3f) }
+                Page.PROFILES -> {
+                    canvas.drawCircle(12f,7f,4f,paint)
+                    canvas.drawArc(4f,13f,20f,27f,180f,180f,false,paint)
+                }
+                Page.SETTINGS -> {
+                    canvas.drawCircle(12f,12f,5f,paint); canvas.drawCircle(12f,12f,2f,paint)
+                    for (i in 0..7) {
+                        canvas.save(); canvas.rotate(i*45f,12f,12f); path(12f,3f,12f,6f); canvas.restore()
+                    }
+                }
+                Page.GUIDE -> {
+                    box(3f,4f,21f,20f)
+                    path(3f,9f,21f,9f); path(3f,14f,21f,14f); path(9f,9f,9f,20f)
+                }
+                Page.CONTINUE, Page.RECENT -> {
+                    canvas.drawCircle(12f,12f,9f,paint)
+                    path(12f,6f,12f,12f,16f,14f)
+                }
+            }
+            canvas.restore()
+        }
+    }
+
     private fun render() {
         if (playing != null || isFinishing || isDestroyed) return
+        val sameHome = page == Page.HOME && renderedPage == Page.HOME && renderedGeneration == generation
+        val oldY = if (sameHome) homeScroll?.scrollY ?: 0 else 0
+        val focusKey = if (sameHome && isTv) (currentFocus?.tag as? String)?.takeIf { it.startsWith("focus:") } else null
+        homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
+        homeScroll = null
         catalogSearchJob?.cancel()
         syncVisibleStatus()
         catalogGrid = null; adapter = null; navSelected = null
@@ -298,88 +407,63 @@ class MainActivity : AppCompatActivity() {
         window.navigationBarColor = BG
         root = col().apply { setBackgroundColor(BG) }
         val compact = !isTv && resources.configuration.screenWidthDp < 360
-        val header = row().apply {
-            val horizontal = dp(if (compact) 10 else 16)
-            setPadding(horizontal, dp(12), horizontal, dp(8))
-        }
-        val brandSize = if (compact) 20 else 25
-        header.addView(txt("NEO", brandSize, WHITE, true))
-        header.addView(txt(" IPTV", brandSize, LAVENDER, true))
-        val account = button(source?.name ?: if (compact) "+ Hesap" else "+ Hesap ekle") {
-            go(Page.PROFILES)
-        }.apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            maxWidth = dp(if (isTv) 225 else 155)
-            minHeight = dp(if (isTv) 52 else 48)
-            setPadding(dp(if (compact) 6 else 10), dp(8),
-                dp(if (compact) 6 else 10), dp(8))
-            contentDescription = "Yayın hesapları, " + (source?.name ?: "Hesap ekle")
-        }
-        if (isTv) {
+        if (!isTv) {
+            val header = row().apply {
+                val horizontal = dp(if (compact) 12 else 16)
+                setPadding(horizontal, dp(10), horizontal, dp(7))
+            }
+            val brandSize = if (compact) 20 else 24
+            header.addView(txt("NEO", brandSize, WHITE, true))
+            header.addView(txt(" IPTV", brandSize, LAVENDER, true))
             header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            header.addView(account, LinearLayout.LayoutParams(-2, -2).apply {
-                marginEnd = dp(8)
-            })
-        } else {
-            header.addView(account, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                marginStart = dp(if (compact) 6 else 10)
-                marginEnd = dp(6)
-            })
+            header.addView(button("⚙ Ayarlar") { go(Page.SETTINGS) }.apply {
+                minHeight = dp(38); contentDescription = "Ayarlar"
+            }, LinearLayout.LayoutParams(-2, dp(40)))
+            add(root, header)
         }
-        // A clearly labelled action is always visible, not buried in the home page.
-        val settingsButton = button("⚙ Ayarlar", true) { go(Page.SETTINGS) }.apply {
-            minHeight = dp(if (isTv) 52 else 48)
-            setPadding(dp(if (compact) 8 else 12), dp(8),
-                dp(if (compact) 8 else 12), dp(8))
-            maxLines = 1
-            contentDescription = "Uygulama ayarları"
-            isSelected = page == Page.SETTINGS
+        val content = LinearLayout(this).apply {
+            orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
         }
-        header.addView(settingsButton, LinearLayout.LayoutParams(-2, -2))
-        add(root, header)
-        val content = LinearLayout(this).apply { orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
         if (isTv) {
             val side = col().apply {
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                setBackgroundColor(BG)
+                setPadding(dp(10), dp(15), dp(9), dp(10))
+                setBackgroundColor(BG); isFocusable = false
             }
-            val destinations = listOf(Page.HOME, Page.SETTINGS) +
-                Page.entries.filter { it != Page.HOME && it != Page.SETTINGS }
+            val brand = row()
+            brand.addView(txt("NEO", 23, WHITE, true))
+            brand.addView(txt(" IPTV", 23, LAVENDER, true))
+            add(side, brand, bottom = 19)
+            val destinations = listOf(Page.HOME, Page.LIVE, Page.MOVIES, Page.SERIES,
+                Page.FAVORITES, Page.SETTINGS, Page.PROFILES, Page.GUIDE, Page.CONTINUE, Page.RECENT)
             destinations.forEach { p ->
-                val b = button("${p.glyph}  ${p.label}", p == page) { go(p) }
-                b.gravity = Gravity.CENTER_VERTICAL
-                add(side, b, bottom = 7)
-                if (p == page) navSelected = b
+                val item = navItem(p, false)
+                add(side, item, bottom = 4)
+                if (p == page) navSelected = item
             }
-            val sidebar = ScrollView(this).apply { isFillViewport = true; addView(side) }
-            content.addView(sidebar, LinearLayout.LayoutParams(dp(190), -1))
+            val sidebar = ScrollView(this).apply {
+                isFillViewport = true; isFocusable = false
+                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+                isVerticalScrollBarEnabled = false; addView(side)
+            }
+            val sideWidth = if (resources.configuration.screenWidthDp >= 1100) 176 else 155
+            content.addView(sidebar, LinearLayout.LayoutParams(dp(sideWidth), -1))
         }
-        val main = col().apply { setPadding(dp(14), dp(8), dp(14), dp(8)) }
+        val main = col().apply { setPadding(dp(if (isTv) 10 else 14), dp(if (isTv) 12 else 3),
+            dp(14), dp(7)) }
         status = txt("", 13, MUTED).apply { maxLines = 2 }
         updateStatus()
-        if (notice.isNotBlank() || busy) add(main, status, bottom = 8)
+        // On the dashboard, an existing catalog stays visible during refresh.
+        if (notice.isNotBlank() || (busy && page != Page.HOME)) add(main, status, bottom = 6)
         body = col()
         main.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
         content.addView(main, if (isTv) LinearLayout.LayoutParams(0, -1, 1f) else LinearLayout.LayoutParams(-1, -1))
         root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         if (!isTv) {
-            val nav = row().apply { setPadding(dp(6), dp(4), dp(6), dp(8)); setBackgroundColor(PANEL) }
-            listOf(Page.HOME, Page.LIVE, Page.MOVIES, Page.SERIES, Page.FAVORITES).forEach { p ->
-                val label = when (p) {
-                    Page.HOME -> "Ana"
-                    Page.LIVE -> "TV"
-                    Page.MOVIES -> "Film"
-                    Page.SERIES -> "Dizi"
-                    else -> "Favori"
-                }
-                val v = txt("${p.glyph}\n$label", 12, if (page == p) LAVENDER else MUTED, true).apply {
-                    gravity = Gravity.CENTER; minHeight = dp(54)
-                    background = selector(if (page == p) PANEL2 else PANEL)
-                    isFocusable = true; isClickable = true
-                    setOnClickListener { go(p) }
-                }
-                weighted(nav, v, 2)
+            val nav = row().apply {
+                setPadding(dp(7), dp(4), dp(7), dp(5)); setBackgroundColor(PANEL)
+            }
+            listOf(Page.HOME, Page.LIVE, Page.MOVIES, Page.SERIES, Page.PROFILES).forEach { p ->
+                nav.addView(navItem(p, true), LinearLayout.LayoutParams(0, dp(56), 1f).apply { marginEnd = dp(2) })
             }
             add(root, nav)
         }
@@ -390,7 +474,15 @@ class MainActivity : AppCompatActivity() {
             Page.SETTINGS -> settingsPage()
             else -> catalogPage()
         }
-        if (isTv && currentFocus == null) navSelected?.requestFocus()
+        renderedPage = page; renderedGeneration = generation
+        if (sameHome && oldY > 0) homeScroll?.let { scroll ->
+            scroll.post { if (scroll.isAttachedToWindow) scroll.scrollTo(0, oldY) }
+        }
+        if (isTv) {
+            val restored = focusKey?.let { root.findViewWithTag<View>(it) }
+            if (restored != null) restored.requestFocus()
+            else if (currentFocus == null) navSelected?.requestFocus()
+        }
     }
 
     private fun updateStatus() {
@@ -408,134 +500,312 @@ class MainActivity : AppCompatActivity() {
 
     private fun scrollBody(): LinearLayout {
         val inner = col().apply { setPadding(0, 0, 0, dp(12)) }
-        val scroll = ScrollView(this).apply { isFillViewport = true; addView(inner) }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            addView(inner)
+        }
+        if (page == Page.HOME) homeScroll = scroll
         body.addView(scroll, LinearLayout.LayoutParams(-1, -1))
         return inner
     }
 
     private fun home() {
         val inner = scrollBody()
-        val hero = col().apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(22), dp(20), dp(22), dp(20))
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                intArrayOf(PURPLE, PANEL, BG)).apply {
-                cornerRadius = dp(20).toFloat()
+        val profile = source
+        if (profile == null) {
+            val hero = col().apply {
+                setPadding(dp(22), dp(24), dp(22), dp(24))
+                background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(PANEL2, PANEL, BG)).apply { cornerRadius = dp(18).toFloat() }
             }
+            add(hero, txt("Yayın dünyan burada", if (isTv) 30 else 25, WHITE, true), bottom = 8)
+            add(hero, txt("Xtream veya M3U hesabını bağla.", 15, MUTED), bottom = 18)
+            add(hero, heroButton("＋ Hesap ekle") { pickSourceType() }, bottom = 8)
+            add(hero, button(if (isTv) "Telefonla hesap ekle • QR" else "TV’ye gönder • QR") {
+                if (isTv) showTvPairing() else scanTvQr()
+            })
+            add(inner, hero, bottom = 18)
+            return
         }
-        add(hero, txt(if (source == null) "Yayınlarını keşfet" else "Hoş geldin, ${source!!.name}", if (isTv) 32 else 26, WHITE, true))
-        add(hero, txt(if (source == null) "Xtream veya M3U hesabını ekle." else "Kanal, film ve dizilerine tek yerden ulaş.", 15, MUTED), bottom = 16)
-        val heroAction = button(if (source == null) "Hesap ekle  +" else "Canlı TV'ye geç  ▶", true) {
-            if (source == null) pickSourceType() else go(Page.LIVE)
+
+        // Only real items from the active account. Avoid unsolicited adult
+        // promotion on the dashboard; the library itself remains unchanged.
+        val movies = dashboardItems(cache[Kind.MOVIE].orEmpty(), 14)
+        val shows = dashboardItems(cache[Kind.SERIES].orEmpty(), 14)
+        val live = dashboardItems(cache[Kind.LIVE].orEmpty(), 14)
+        val featured = (movies.filter { artwork(it).toHttpUrlOrNull() != null }.take(3) +
+            shows.filter { artwork(it).toHttpUrlOrNull() != null }.take(3)).distinctBy { it.id }
+        val heroItems = featured.ifEmpty {
+            (movies.take(2) + shows.take(2)).ifEmpty { live.take(4) }
         }
-        hero.addView(heroAction, LinearLayout.LayoutParams(if (isTv) dp(220) else -1, -2))
-        add(inner, hero, bottom = 12)
-        add(inner, button(if (isTv) "▦  Telefonla hesap ekle" else "▦  TV’ye gönder", true) {
+        if (heroItems.isNotEmpty()) {
+            val hero = cinemaHero(heroItems)
+            add(inner, hero, height = hero.minimumHeight, bottom = 18)
+        } else {
+            val banner = col().apply {
+                setPadding(dp(20), dp(20), dp(20), dp(20))
+                background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(PANEL2, BG)).apply { cornerRadius = dp(18).toFloat() }
+            }
+            add(banner, txt("Hoş geldin, ${profile.name}", if (isTv) 26 else 22, WHITE, true), bottom = 6)
+            add(banner, txt(if (busy || catalogJobs.isNotEmpty()) "Yayınların hazırlanıyor…" else "Yayın kataloğunu keşfet.", 14, MUTED), bottom = 14)
+            add(banner, heroButton("▶ Canlı TV") { go(Page.LIVE) })
+            add(inner, banner, bottom = 16)
+        }
+
+        val unfinished = dashboardItems(watchEntries.values.map { it.media }, 12)
+        if (unfinished.isNotEmpty()) shelf(inner, "İzlemeye devam et", Page.CONTINUE, unfinished, true)
+        val recentChannel = lastLive()?.takeIf { homeSuitable(it) }
+        val channelItems = (listOfNotNull(recentChannel) + live).distinctBy { it.id }.take(12)
+        shelf(inner, "Canlı TV", Page.LIVE, channelItems)
+        shelf(inner, "Filmleri keşfet", Page.MOVIES, movies)
+        shelf(inner, "Dizileri keşfet", Page.SERIES, shows)
+        val favorites = dashboardItems(savedFavorites.values.toList(), 12)
+        if (favorites.isNotEmpty()) shelf(inner, "Listem", Page.FAVORITES, favorites)
+        val viewed = dashboardItems(recent.values.toList(), 12)
+        if (viewed.isNotEmpty()) shelf(inner, "Son izlenenler", Page.RECENT, viewed)
+        val shortcuts = row()
+        weighted(shortcuts, button("TV Rehberi") { go(Page.GUIDE) }.apply { tag = "focus:home:guide" })
+        weighted(shortcuts, button("Listem") { go(Page.FAVORITES) }.apply { tag = "focus:home:favorites" }, 0)
+        add(inner, shortcuts, bottom = 8)
+        val accountTools = row()
+        weighted(accountTools, button(if (isTv) "QR ile hesap ekle" else "TV’ye gönder") {
             if (isTv) showTvPairing() else scanTvQr()
-        }, bottom = 12)
-        lastLive()?.let { last ->
-            add(inner, button("▶  Son kanal: ${last.title}", true) { openMedia(last) }
-                .apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, bottom = 12)
-        }
-        val unfinished = watchEntries.values.filter { canView(it.media) }
-        if (unfinished.isNotEmpty()) {
-            val heading = row()
-            heading.addView(txt("İzlemeye devam et", 20, WHITE, true),
-                LinearLayout.LayoutParams(0, -2, 1f))
-            heading.addView(button("Tümü") { go(Page.CONTINUE) })
-            add(inner, heading, bottom = 8)
-            unfinished.take(3).forEach { entry ->
-                val tile = row().apply {
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = selector(PANEL, 12)
-                    setPadding(dp(10), dp(8), dp(10), dp(8))
-                    isFocusable = true; isClickable = true
-                    setOnClickListener { resumeEntry(entry.media) }
-                    setOnLongClickListener { mediaOptions(entry.media); true }
-                }
-                val image = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-                tile.addView(image, LinearLayout.LayoutParams(dp(64), dp(85)).apply { marginEnd = dp(12) })
-                loadImage(image, entry.media.image)
-                val info = col()
-                add(info, txt(entry.media.title, 15, WHITE, true).apply { maxLines = 2 })
-                add(info, txt(entry.label(), 12, MUTED), bottom = 5)
-                entry.percent()?.let { progress ->
-                    add(info, watchBar().apply { this.progress = progress }, -1, dp(5))
-                }
-                tile.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-                tile.addView(txt("▶", 20, LAVENDER, true))
-                add(inner, tile, bottom = 7)
+        }.apply { tag = "focus:home:qr" })
+        weighted(accountTools, button("Hesaplar") { go(Page.PROFILES) }.apply { tag = "focus:home:accounts" }, 0)
+        add(inner, accountTools, bottom = 10)
+        scheduleDashboardLoads()
+    }
+
+    private val hiddenPreviewWords = Regex("(^| )(adult|xxx|porno|porn|erotik|erotic|yetişkin|yetiskin|18 plus|18plus|18)( |$)")
+    private fun homeSuitable(media: Media): Boolean {
+        if (!canView(media)) return false
+        return !hiddenPreviewWords.containsMatchIn(searchKey(media.category + " " + media.title))
+    }
+
+    private fun dashboardItems(items: List<Media>, limit: Int): List<Media> =
+        items.asSequence().filter(::homeSuitable).distinctBy { it.id }.take(limit).toList()
+
+    private fun artwork(media: Media): String =
+        media.image.ifBlank { media.metadata?.poster.orEmpty() }
+
+    private fun heroButton(label: String, action: () -> Unit): TextView =
+        txt(label, if (isTv) 15 else 13, BG, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(if (isTv) 44 else 42)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), shape(WHITE, 10, LAVENDER))
+                addState(intArrayOf(android.R.attr.state_pressed), shape(WHITE, 10))
+                addState(intArrayOf(), shape(LAVENDER, 10))
             }
-            gap(inner, 8)
+            isFocusable = true; isClickable = true
+            setOnClickListener { action() }
         }
-        line(inner, "İçerik", 20); gap(inner)
-        val destinations = listOf(
-            Triple(Page.LIVE, "Canlı TV", PURPLE),
-            Triple(Page.MOVIES, "Filmler", PANEL2),
-            Triple(Page.SERIES, "Diziler", PANEL2),
-            Triple(Page.FAVORITES, "Favoriler", PANEL2)
-        )
-        destinations.chunked(if (isTv) 4 else 2).forEach { chunk ->
-            val strip = row()
-            chunk.forEach { (destination, label, color) ->
-                val tile = col().apply {
-                    setPadding(dp(16), dp(16), dp(12), dp(14))
-                    background = selector(color, 16)
-                    isFocusable = true; isClickable = true
-                    setOnClickListener { go(destination) }
-                    minimumHeight = dp(if (isTv) 106 else 104)
+
+    private fun cinemaHero(items: List<Media>): FrameLayout {
+        val widthDp = resources.configuration.screenWidthDp
+        val heightDp = resources.configuration.screenHeightDp
+        val tileHeight = if (isTv) (heightDp * .48f).toInt().coerceIn(190, 350)
+            else if (widthDp > heightDp) 240 else (widthDp * .78f).toInt().coerceIn(245, 360)
+        val panel = FrameLayout(this).apply {
+            minimumHeight = dp(tileHeight)
+            layoutParams = LinearLayout.LayoutParams(-1, dp(tileHeight))
+            background = shape(PANEL, 18); clipToOutline = true
+        }
+        val picture = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        val imageWidth = if (isTv) dp((widthDp * .54f).toInt()) else -1
+        panel.addView(picture, FrameLayout.LayoutParams(imageWidth, -1, Gravity.END or Gravity.TOP))
+        val shade = View(this).apply {
+            background = GradientDrawable(
+                if (isTv) GradientDrawable.Orientation.LEFT_RIGHT else GradientDrawable.Orientation.BOTTOM_TOP,
+                if (isTv) intArrayOf(BG, BG, 0xD907101B.toInt(), 0x4007101B)
+                else intArrayOf(BG, 0xE607101B.toInt(), 0x6607101B, 0x1007101B))
+        }
+        panel.addView(shade, FrameLayout.LayoutParams(-1, -1))
+        val info = col().apply { setPadding(dp(18), dp(12), dp(14), dp(14)) }
+        val contentWidth = if (isTv) dp(((widthDp - 145) * .66f).toInt().coerceAtLeast(250)) else -1
+        panel.addView(info, FrameLayout.LayoutParams(contentWidth, -2, Gravity.BOTTOM or Gravity.START))
+        val title = txt("", if (isTv) { if (heightDp < 480) 24 else 30 } else 25, WHITE, true).apply {
+            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val facts = txt("", 12, MUTED, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        val description = txt("", 13, WHITE).apply { maxLines = if (isTv) 2 else 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        add(info, title, bottom = 5)
+        add(info, facts, bottom = 5)
+        add(info, description, bottom = 9)
+        var index = homeHeroIndex.coerceIn(0, items.lastIndex)
+        val actions = row()
+        val play = heroButton("▶ İzle") { openMedia(items[index]) }.apply { tag = "focus:hero:play" }
+        val favorite = button("＋ Listeme ekle") { toggleFavorite(items[index]) }.apply {
+            tag = "focus:hero:favorite"; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        weighted(actions, play)
+        weighted(actions, favorite, 0)
+        add(info, actions, bottom = if (items.size > 1) 5 else 0)
+        val indicators = row()
+        val position = txt("", 12, MUTED, true).apply { gravity = Gravity.CENTER }
+        fun update() {
+            val media = items[index]
+            homeHeroIndex = index
+            val detail = if (media.kind == Kind.LIVE) null else MovieInfo.basic(media)
+            title.text = detail?.title?.ifBlank { media.title } ?: media.title
+            facts.text = listOfNotNull(
+                when (media.kind) { Kind.LIVE -> "Canlı TV"; Kind.MOVIE -> "Film"; else -> "Dizi" },
+                detail?.year?.takeIf { it.isNotBlank() },
+                detail?.genre?.takeIf { it.isNotBlank() } ?: media.category.takeIf { it.isNotBlank() },
+                ProviderScore.parse(detail?.providerRating)?.let { "★ ${it.normalizedText()}/10" }
+            ).joinToString("  •  ")
+            description.text = detail?.plot.orEmpty()
+            description.visibility = if (!isTv || heightDp >= 480) {
+                if (description.text.isBlank()) View.GONE else View.VISIBLE
+            } else View.GONE
+            play.text = if (media.kind == Kind.SERIES) "▶ Bölümler" else "▶ İzle"
+            favorite.text = if (savedFavorites.containsKey(media.id)) "✓ Listemde" else "＋ Listeme ekle"
+            position.text = "${index + 1} / ${items.size}"
+            picture.scaleType = if (media.kind == Kind.LIVE) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+            loadImage(picture, artwork(media))
+        }
+        if (items.size > 1) {
+            val previous = button("‹") { index = (index + items.size - 1) % items.size; update() }.apply {
+                minHeight = dp(36); contentDescription = "Önceki içerik"; tag = "focus:hero:previous"
+            }
+            val next = button("›") { index = (index + 1) % items.size; update() }.apply {
+                minHeight = dp(36); contentDescription = "Sonraki içerik"; tag = "focus:hero:next"
+            }
+            indicators.addView(previous, LinearLayout.LayoutParams(dp(42), dp(36)))
+            indicators.addView(position, LinearLayout.LayoutParams(0, -2, 1f))
+            indicators.addView(next, LinearLayout.LayoutParams(dp(42), dp(36)))
+            add(info, indicators)
+            val rotate = object : Runnable {
+                override fun run() {
+                    if (page != Page.HOME || playing != null || !panel.isAttachedToWindow) return
+                    if (foreground && !panel.hasFocus()) { index = (index + 1) % items.size; update() }
+                    handler.postDelayed(this, 9000L)
                 }
-                add(tile, txt(destination.glyph, 32, LAVENDER, true))
-                gap(tile, 5)
-                add(tile, txt(label, 15, WHITE, true))
-                weighted(strip, tile)
             }
-            add(inner, strip, bottom = 8)
+            homeHeroTask = rotate
+            handler.postDelayed(rotate, 9000L)
         }
-        val tools = row()
-        weighted(tools, button("▦  TV Rehberi") { go(Page.GUIDE) })
-        weighted(tools, button("▤  Hesaplar") { go(Page.PROFILES) }, 0)
-        add(inner, tools, bottom = 8)
-        add(inner, button("▷  İzlemeye devam et") { go(Page.CONTINUE) }, bottom = 12)
-        val categories = visibleMedia(cache[Kind.LIVE].orEmpty()).asSequence()
-            .map { it.category }.distinct().take(8).toList()
-        if (categories.isNotEmpty()) {
-            line(inner, "Canlı TV kategorileri", 18)
-            gap(inner, 8)
-            categories.chunked(if (isTv) 4 else 2).forEach { chunk ->
-                val row = row()
-                chunk.forEach { name ->
-                    weighted(row, button(name) {
-                        go(Page.LIVE); category = name; render()
-                        if (isTv) catalogGrid?.requestFocus()
-                    }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        update()
+        return panel
+    }
+
+    private fun shelf(parent: LinearLayout, title: String, destination: Page,
+                      items: List<Media>, resume: Boolean = false) {
+        val header = row()
+        header.addView(txt(title, if (isTv) 21 else 19, WHITE, true),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(button("Tümü ›") { go(destination) }.apply {
+            minHeight = dp(36); tag = "focus:shelf:$destination"
+        })
+        add(parent, header, bottom = 7)
+        if (items.isEmpty()) {
+            // Don't invent content or programme data when the provider has none.
+            val key = when (destination) { Page.LIVE -> Kind.LIVE; Page.MOVIES -> Kind.MOVIE
+                Page.SERIES -> Kind.SERIES; else -> null }
+            val waiting = key != null && (catalogJobs.containsKey(catalogKey(key)) ||
+                (source != null && !cache.containsKey(key) && catalogErrors[catalogKey(key)] == null))
+            add(parent, button(if (waiting) "Hazırlanıyor…  •  Listeyi aç" else "Listeyi aç") { go(destination) }
+                .apply { tag = "focus:empty:$destination" }, bottom = 14)
+            return
+        }
+        val strip = row().apply {
+            setPadding(dp(2), dp(2), dp(2), dp(3)); clipChildren = false
+            gravity = Gravity.TOP
+        }
+        val horizontal = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFocusable = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            clipToPadding = false; addView(strip)
+        }
+        items.forEach { media ->
+            val poster = media.kind != Kind.LIVE
+            val itemWidth = if (poster) (if (isTv) 126 else 113) else (if (isTv) 184 else 158)
+            val item = col().apply {
+                background = selector(PANEL, 12)
+                setPadding(dp(5), dp(5), dp(5), dp(8))
+                isFocusable = true; isClickable = true
+                tag = "focus:shelf:$destination:${media.id}"
+                contentDescription = media.title
+                setOnClickListener {
+                    if (resume) resumeEntry(media)
+                    else if (media.kind == Kind.LIVE) openMedia(media)
+                    else cinemaDetails(media)
                 }
-                add(inner, row, bottom = 6)
+                setOnLongClickListener { mediaOptions(media); true }
+            }
+            val art = FrameLayout(this).apply { background = shape(PANEL2, 8); clipToOutline = true }
+            val placeholder = txt(if (poster) "▶" else "TV", 23, LAVENDER, true).apply { gravity = Gravity.CENTER }
+            art.addView(placeholder, FrameLayout.LayoutParams(-1, -1))
+            val picture = ImageView(this).apply {
+                scaleType = if (poster) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            art.addView(picture, FrameLayout.LayoutParams(-1, -1))
+            if (!poster) {
+                val badge = txt("● CANLI", 10, WHITE, true).apply {
+                    setPadding(dp(7), dp(3), dp(7), dp(3)); background = shape(0xC50A1422.toInt(), 6)
+                }
+                art.addView(badge, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START)
+                    .apply { setMargins(dp(5), 0, 0, dp(5)) })
+            }
+            loadImage(picture, artwork(media))
+            add(item, art, -1, dp(if (poster) (if (isTv) 163 else 149) else (if (isTv) 98 else 84)), 6)
+            val titleText = if (poster) MovieInfo.basic(media).title.ifBlank { media.title } else media.title
+            add(item, txt(titleText, 13, WHITE, true).apply {
+                minLines = 2; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(3), 0, dp(3), 0)
+            })
+            val entry = if (resume) watchEntries[media.id] else null
+            val sub = entry?.label() ?: if (poster) {
+                val detail = MovieInfo.basic(media)
+                listOfNotNull(detail.year.takeIf { it.isNotBlank() },
+                    ProviderScore.parse(detail.providerRating)?.let { "★ ${it.normalizedText()}" })
+                    .joinToString(" • ").ifBlank { media.category }
+            } else guideCache[media.id]?.takeIf {
+                SystemClock.elapsedRealtime() - it.first < 120_000L
+            }?.second?.firstOrNull { it.isNow() }?.title ?: media.category
+            add(item, txt(sub, 11, MUTED).apply {
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(3), 0, dp(3), 0)
+            })
+            entry?.percent()?.let { pct -> add(item, watchBar().apply { progress = pct }, -1, dp(5)) }
+            strip.addView(item, LinearLayout.LayoutParams(dp(itemWidth), -2).apply { marginEnd = dp(9) })
+        }
+        add(parent, horizontal, bottom = 14)
+    }
+
+    // Sequential, once-per-cache lifecycle. A fresh encrypted snapshot avoids
+    // provider requests, and switching screens doesn't trigger duplicate loads.
+    private fun scheduleDashboardLoads() {
+        val selected = source ?: return
+        if (!selected.xtream || !foreground || launchLastChannel || page != Page.HOME ||
+            playing != null || homeLoadJob?.isActive == true) return
+        val wanted = listOf(Kind.MOVIE, Kind.SERIES).filter { kind ->
+            if (cache.containsKey(kind)) false else {
+                val last = catalogAttempts[kind]
+                last == null || SystemClock.elapsedRealtime() - last >= 15L * 60L * 1000L
             }
         }
-        gap(inner, 8)
-        val heading = row()
-        heading.addView(txt("Son izlenenler", 20, WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
-        heading.addView(button("Tümü") { go(Page.RECENT) })
-        add(inner, heading, bottom = 8)
-        val visibleRecent = recent.values.filter(::canView)
-        if (visibleRecent.isEmpty()) add(inner, txt("İzlediğin yayınlar burada görünecek.", 14, MUTED, false), bottom = 10)
-        else visibleRecent.take(3).forEach { media ->
-            val r = row().apply {
-                background = selector(PANEL); isFocusable = true; isClickable = true
-                setPadding(dp(10), dp(8), dp(10), dp(8))
-                setOnClickListener { openMedia(media) }
+        if (wanted.isEmpty()) return
+        val token = generation
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            delay(350)
+            catalogJobs[Kind.LIVE]?.join()
+            for (kind in wanted) {
+                if (generation != token || source != selected || page != Page.HOME || !foreground || playing != null) break
+                fetch(kind, display = false)
+                catalogJobs[kind]?.join()
             }
-            val image = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
-            r.addView(image, LinearLayout.LayoutParams(dp(68), dp(48)).apply { marginEnd = dp(12) })
-            loadImage(image, media.image)
-            val info = col()
-            add(info, txt(media.title, 15, WHITE, true).apply { maxLines = 1 })
-            add(info, txt(media.category, 12, MUTED))
-            r.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-            r.addView(txt("▶", 18, LAVENDER))
-            add(inner, r, bottom = 6)
         }
+        homeLoadJob = job
+        job.start()
     }
 
     private fun go(target: Page) {
@@ -629,6 +899,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun clearCatalogSession() {
         generation++
+        homeLoadJob?.cancel(); homeLoadJob = null
+        homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
+        homeHeroIndex = 0
         catalogSearchJob?.cancel()
         catalogJobs.values.forEach { it.cancel() }
         episodeJobs.values.forEach { it.cancel() }
@@ -805,7 +1078,7 @@ class MainActivity : AppCompatActivity() {
         add(body, count, bottom = 6)
         val grid = GridView(this).apply {
             numColumns = GridView.AUTO_FIT
-            columnWidth = dp(if (isTv) 188 else 145)
+            columnWidth = dp(if (page == Page.LIVE || page == Page.GUIDE) { if (isTv) 174 else 145 } else { if (isTv) 142 else 132 })
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
             horizontalSpacing = dp(9); verticalSpacing = dp(9)
             gravity = Gravity.CENTER
@@ -905,10 +1178,10 @@ class MainActivity : AppCompatActivity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val media = items[position]
             val card = (convertView as? LinearLayout) ?: col().apply {
-                background = shape(PANEL, 12)
-                setPadding(dp(8), dp(8), dp(8), dp(8))
-                val art = FrameLayout(this@MainActivity).apply { background = shape(PANEL2, 9) }
-                val image = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+                background = shape(PANEL, 10)
+                setPadding(dp(5), dp(5), dp(5), dp(7))
+                val art = FrameLayout(this@MainActivity).apply { background = shape(PANEL2, 9); clipToOutline = true }
+                val image = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.FIT_CENTER; clipToOutline = true }
                 val placeholder = txt("▶", 30, LAVENDER, true).apply { gravity = Gravity.CENTER }
                 art.addView(placeholder, FrameLayout.LayoutParams(-1, -1))
                 art.addView(image, FrameLayout.LayoutParams(-1, -1))
@@ -920,7 +1193,7 @@ class MainActivity : AppCompatActivity() {
             val art = card.getChildAt(0) as FrameLayout
             val image = art.getChildAt(1) as ImageView
             val isPoster = media.kind in listOf(Kind.MOVIE, Kind.SERIES, Kind.EPISODE)
-            art.layoutParams = LinearLayout.LayoutParams(-1, dp(if (isPoster) { if (isTv) 202 else 190 } else { if (isTv) 88 else 74 }))
+            art.layoutParams = LinearLayout.LayoutParams(-1, dp(if (isPoster) { if (isTv) 180 else 170 } else { if (isTv) 96 else 82 }))
             image.scaleType = if (isPoster) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
             (card.getChildAt(1) as TextView).text = (if (savedFavorites.containsKey(media.id)) "★ " else "") + media.title
             val info = movieInfoCache[media.id]?.second ?: media.metadata
@@ -940,13 +1213,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadImage(target: ImageView, address: String) {
+        if (target.tag == address && target.drawable != null) return
         target.tag = address
         target.setImageDrawable(null)
         val url = address.toHttpUrlOrNull() ?: return
         cacheImages.get(address)?.let { target.setImageBitmap(it); return }
+        val waiting = pendingImages[address]
+        if (waiting != null) {
+            if (waiting.none { it.get() === target }) waiting.add(java.lang.ref.WeakReference(target))
+            return
+        }
+        pendingImages[address] = mutableListOf(java.lang.ref.WeakReference(target))
         images.execute {
+            var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/2.0").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.0").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -957,13 +1238,21 @@ class MainActivity : AppCompatActivity() {
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                         if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outWidth > 20000 || bounds.outHeight > 20000) return@use
                         var sample = 1
-                        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 700) sample *= 2
-                        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
-                            BitmapFactory.Options().apply { inSampleSize = sample }) ?: return@use
-                        cacheImages.put(address, bitmap)
-                        runOnUiThread { if (target.tag == address && !isDestroyed) target.setImageBitmap(bitmap) }
+                        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 850) sample *= 2
+                        decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+                            BitmapFactory.Options().apply { inSampleSize = sample })
                     }
-            } catch (_: Exception) { /* Logo is optional. */ }
+            } catch (_: Exception) { /* Artwork is optional. */ }
+            finally {
+                val ready = decoded
+                if (ready != null) cacheImages.put(address, ready)
+                runOnUiThread {
+                    val targets = pendingImages.remove(address).orEmpty()
+                    if (ready != null && !isDestroyed) targets.forEach { ref ->
+                        ref.get()?.let { image -> if (image.tag == address) image.setImageBitmap(ready) }
+                    }
+                }
+            }
         }
     }
 
@@ -1018,6 +1307,7 @@ class MainActivity : AppCompatActivity() {
         fun renderVisible() {
             val visible = visibleCatalogKind()
             if (visible != null && catalogKey(visible) == key) render()
+            else if (page == Page.HOME && key != Kind.LIVE && !catalogJobs.containsKey(key)) render()
         }
         if (catalogJobs.containsKey(key)) {
             if (display) render()
@@ -1236,7 +1526,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 3.9", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.0", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -1630,7 +1920,11 @@ class MainActivity : AppCompatActivity() {
             add(inner, card, bottom = 10)
         }
         add(inner, txt("Yalnızca erişim iznin olan yayınları ekle. HTTPS bağlantıları tercih et.", 13, MUTED), bottom = 12)
+        add(inner, button("Listem / Favoriler") { go(Page.FAVORITES) }, bottom = 8)
+        add(inner, button("İzlemeye devam et") { go(Page.CONTINUE) }, bottom = 8)
         add(inner, button("Son izlenenler") { go(Page.RECENT) }, bottom = 8)
+        add(inner, button("TV Rehberi") { go(Page.GUIDE) }, bottom = 8)
+        add(inner, button("Ayarlar") { go(Page.SETTINGS) }, bottom = 8)
     }
 
     private fun pickSourceType() {
@@ -2416,6 +2710,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startPlayer(media: Media, position: Long) {
+        homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         catalogSearchJob?.cancel()
         releasePlayer()
@@ -3156,6 +3451,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         resumeLastLiveIfNeeded(Kind.LIVE)
+        scheduleDashboardLoads()
         refreshDueCatalogs()
         handler.removeCallbacks(dailyCatalogCheck)
         handler.postDelayed(dailyCatalogCheck, 15L * 60L * 1000L)
@@ -3175,6 +3471,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        homeHeroTask?.let(handler::removeCallbacks)
+        homeHeroTask = null
+        homeLoadJob?.cancel()
         pairDialog?.dismiss()
         pairConfirmation?.dismiss()
         pairJob?.cancel()
@@ -3187,6 +3486,7 @@ class MainActivity : AppCompatActivity() {
         releasePlayer()
         clearCatalogSession()
         images.shutdownNow()
+        pendingImages.clear()
         super.onDestroy()
     }
 }
