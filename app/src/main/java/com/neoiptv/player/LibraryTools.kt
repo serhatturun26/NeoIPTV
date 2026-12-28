@@ -12,8 +12,8 @@ enum class LibrarySort(val label: String) {
     PROVIDER("Liste sırası"),
     NAME_ASC("A–Z"),
     NAME_DESC("Z–A"),
-    YEAR_NEWEST("En yeni"),
-    YEAR_OLDEST("En eski"),
+    YEAR_NEWEST("En yeni yayın tarihi"),
+    YEAR_OLDEST("En eski yayın tarihi"),
     SCORE_DESC("Puan yüksekten düşüğe")
 }
 
@@ -98,14 +98,69 @@ data class ProviderScore private constructor(
     }
 }
 
+fun currentReleaseYear(): Int = java.time.LocalDate.now().year
+
+data class ProviderRelease(val year: Int?, val date: String = "")
+
+fun providerRelease(media: Media, detail: MovieInfo? = null): ProviderRelease {
+    if (media.kind == Kind.LIVE) return ProviderRelease(null)
+    val info = detail ?: media.metadata
+    val rawDate = info?.releaseDate.orEmpty()
+    val year = info?.year?.toIntOrNull()?.takeIf { it in 1800..2099 }
+        ?: rawDate.take(4).toIntOrNull()?.takeIf { it in 1800..2099 }
+        ?: media.metadata?.year?.toIntOrNull()?.takeIf { it in 1800..2099 }
+        ?: MovieInfo.titleYear(media.title).toIntOrNull()
+    // MovieInfo has normalized exact dates at ingestion. A year by itself is
+    // valid but must not be assigned an invented month or day.
+    val date = rawDate.takeIf { it.length == 10 && year != null && it.take(4) == year.toString() }.orEmpty()
+    return ProviderRelease(year, date)
+}
+
+fun newestReleaseComparator(currentYear: Int): Comparator<ProviderRelease> =
+    compareBy<ProviderRelease> {
+        when {
+            it.year == null -> 2
+            it.year > currentYear -> 1
+            else -> 0
+        }
+    }.thenBy { release ->
+        val year = release.year ?: 0
+        if (year > currentYear) year else -year
+    }.thenByDescending { it.date }
+
+private val oldestReleaseComparator = compareBy<ProviderRelease> { it.year ?: Int.MAX_VALUE }
+    .thenBy { it.date.ifBlank { "9999-99-99" } }
+
+private data class ReleaseRow(val media: Media, val release: ProviderRelease, val order: Int)
+
+// Fast initial ordering: no search-text index, metadata requests, or repeated
+// date extraction in the comparator. Provider list order breaks ties.
+suspend fun newestCatalog(items: List<Media>, details: Map<String, MovieInfo>,
+                          currentYear: Int): List<Media> {
+    val rows = ArrayList<ReleaseRow>(items.size)
+    items.forEachIndexed { index, media ->
+        if (index % 256 == 0) currentCoroutineContext().ensureActive()
+        rows.add(ReleaseRow(media, providerRelease(media, details[media.id]), index))
+    }
+    val comparator = newestReleaseComparator(currentYear)
+    rows.sortWith(Comparator { a, b ->
+        val result = comparator.compare(a.release, b.release)
+        if (result != 0) result else a.order.compareTo(b.order)
+    })
+    currentCoroutineContext().ensureActive()
+    return rows.map { it.media }
+}
+
 private data class SearchRow(
     val media: Media,
     val text: String,
     val name: String,
-    val year: Int?,
+    val release: ProviderRelease,
     val providerScore: Double?,
     val order: Int
-)
+) {
+    val year: Int? get() = release.year
+}
 
 class LibraryIndex private constructor(private val rows: List<SearchRow>) {
     companion object {
@@ -118,13 +173,13 @@ class LibraryIndex private constructor(private val rows: List<SearchRow>) {
                 if (index % 256 == 0) currentCoroutineContext().ensureActive()
                 val info = if (media.kind == Kind.LIVE) null
                     else details[media.id] ?: MovieInfo.basic(media)
-                val year = info?.year?.toIntOrNull()?.takeIf { it in 1800..2099 }
+                val release = providerRelease(media, info)
                 val score = ProviderScore.parse(info?.providerRating)?.normalized
                 val title = info?.title?.takeIf { it.isNotBlank() } ?: media.title
                 val text = searchKey(listOf(media.title, title, media.category,
-                    info?.year.orEmpty(), info?.genre.orEmpty(),
+                    release.year?.toString().orEmpty(), info?.genre.orEmpty(),
                     info?.cast.orEmpty(), info?.director.orEmpty()).joinToString(" "))
-                result.add(SearchRow(media, text, searchKey(title), year, score, index))
+                result.add(SearchRow(media, text, searchKey(title), release, score, index))
             }
             return LibraryIndex(result)
         }
@@ -175,10 +230,18 @@ class LibraryIndex private constructor(private val rows: List<SearchRow>) {
                 matches.sortWith(compareBy<SearchRow> { it.name }.thenBy { it.order })
             LibrarySort.NAME_DESC ->
                 matches.sortWith(compareByDescending<SearchRow> { it.name }.thenBy { it.order })
-            LibrarySort.YEAR_NEWEST ->
-                matches.sortWith(compareByDescending<SearchRow> { it.year ?: -1 }.thenBy { it.order })
+            LibrarySort.YEAR_NEWEST -> {
+                val comparator = newestReleaseComparator(currentReleaseYear())
+                matches.sortWith(Comparator { a, b ->
+                    val value = comparator.compare(a.release, b.release)
+                    if (value != 0) value else a.order.compareTo(b.order)
+                })
+            }
             LibrarySort.YEAR_OLDEST ->
-                matches.sortWith(compareBy<SearchRow> { it.year ?: Int.MAX_VALUE }.thenBy { it.order })
+                matches.sortWith(Comparator { a, b ->
+                    val value = oldestReleaseComparator.compare(a.release, b.release)
+                    if (value != 0) value else a.order.compareTo(b.order)
+                })
             LibrarySort.SCORE_DESC ->
                 matches.sortWith(compareByDescending<SearchRow> { it.providerScore ?: -1.0 }.thenBy { it.order })
         }
