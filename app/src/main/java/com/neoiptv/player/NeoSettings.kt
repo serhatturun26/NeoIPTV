@@ -52,6 +52,17 @@ class NeoSettings(context: Context) {
         get() = prefs.getBoolean("auto_reconnect", true)
         set(value) { prefs.edit().putBoolean("auto_reconnect", value).apply() }
 
+    // Opt-in: never change episodes automatically for existing installations.
+    var autoNextEpisode: Boolean
+        get() = prefs.getBoolean("auto_next_episode", false)
+        set(value) { prefs.edit().putBoolean("auto_next_episode", value).apply() }
+
+    var autoNextSeconds: Int
+        get() = prefs.getInt("auto_next_seconds", 8).let { if (it in listOf(5, 8, 15)) it else 8 }
+        set(value) {
+            if (value in listOf(5, 8, 15)) prefs.edit().putInt("auto_next_seconds", value).apply()
+        }
+
     var resumeLive: Boolean
         get() = prefs.getBoolean("resume_live", false)
         set(value) { prefs.edit().putBoolean("resume_live", value).apply() }
