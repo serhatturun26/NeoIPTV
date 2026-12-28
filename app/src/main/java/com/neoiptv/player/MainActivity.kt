@@ -43,6 +43,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
@@ -111,8 +112,20 @@ class MainActivity : AppCompatActivity() {
     private var page = Page.HOME
     private var series: Media? = null
     private var episodes = emptyList<Media>()
-    private var job: Job? = null
-    private var generation = 0
+    // Downloads are owned by the active account, not by individual screens.
+    private val catalogJobs = mutableMapOf<Kind, Job>()
+    private val catalogErrors = mutableMapOf<Kind, String>()
+    private val episodeJobs = mutableMapOf<String, Job>()
+    private val episodeErrors = mutableMapOf<String, String>()
+    private val episodeCache = linkedMapOf<String, List<Media>>()
+    private data class CachedIndex(
+        val snapshot: List<Media>,
+        val revision: Long,
+        val index: LibraryIndex
+    )
+    private val searchIndexes = linkedMapOf<String, CachedIndex>()
+    private var detailsRevision = 0L
+    private var generation = 0L
     private var busy = false
     private var notice = ""
     private var query = ""
@@ -242,6 +255,7 @@ class MainActivity : AppCompatActivity() {
     private fun render() {
         if (playing != null || isFinishing || isDestroyed) return
         catalogSearchJob?.cancel()
+        syncVisibleStatus()
         catalogGrid = null; adapter = null; navSelected = null
         window.statusBarColor = BG
         window.navigationBarColor = BG
@@ -313,7 +327,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatus() {
         if (::status.isInitialized) {
-            status.text = notice.ifBlank { if (busy) "Yükleniyor…" else "" }
+            status.text = notice.ifBlank {
+                if (busy) {
+                    val available = if (series != null) episodes.isNotEmpty()
+                        else visibleCatalogKind()?.let { cache[it]?.isNotEmpty() } == true
+                    if (available) "Liste arka planda yenileniyor…" else "Yükleniyor…"
+                } else ""
+            }
             status.setTextColor(if (busy) LAVENDER else MUTED)
         }
     }
@@ -407,7 +427,8 @@ class MainActivity : AppCompatActivity() {
         add(inner, tools, bottom = 8)
         add(inner, button("▷  İzlemeye devam et") { go(Page.CONTINUE) }, bottom = 8)
         add(inner, button("⚙  Uygulama ayarları") { go(Page.SETTINGS) }, bottom = 12)
-        val categories = cache[Kind.LIVE].orEmpty().filter(::canView).map { it.category }.distinct().take(8)
+        val categories = visibleMedia(cache[Kind.LIVE].orEmpty()).asSequence()
+            .map { it.category }.distinct().take(8).toList()
         if (categories.isNotEmpty()) {
             line(inner, "Canlı TV kategorileri", 18)
             gap(inner, 8)
@@ -449,10 +470,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun go(target: Page) {
         launchLastChannel = false
-        job?.cancel(); generation++; busy = false
         page = target; series = null; episodes = emptyList(); query = ""; category = "Tümü"; notice = ""
         resetLibraryFilters()
-        val kind = pageKind()
+        val kind = visibleCatalogKind()
         if (kind != null && source != null && !cache.containsKey(kind)) fetch(kind)
         else render()
     }
@@ -464,13 +484,66 @@ class MainActivity : AppCompatActivity() {
         else -> null
     }
 
-    private fun data(): List<Media> = (when {
+    private fun data(): List<Media> = visibleMedia(when {
         series != null -> episodes
         page == Page.FAVORITES -> savedFavorites.values.toList()
         page == Page.RECENT -> recent.values.toList()
         page == Page.CONTINUE -> watchEntries.values.map { it.media }
         else -> pageKind()?.let { cache[it] }.orEmpty()
-    }).filter(::canView)
+    })
+
+    // Read the category locks only once, not once per item of a large list.
+    private fun visibleMedia(items: List<Media>): List<Media> {
+        val id = source?.id ?: return items
+        if (id in unlockedProfiles) return items
+        val locked = settings.lockedCategories(id)
+        if (locked.isEmpty()) return items
+        return items.filter {
+            it.kind != Kind.LIVE || liveIndex[it.id]?.let { live -> live.category !in locked } == true
+        }
+    }
+
+    private fun visibleCatalogKind(): Kind? = when {
+        series != null -> null
+        page == Page.HOME -> Kind.LIVE
+        else -> pageKind()
+    }
+
+    // M3U contains all categories in a single download.
+    private fun catalogKey(kind: Kind): Kind =
+        if (source?.xtream == false) Kind.LIVE else kind
+
+    private fun syncVisibleStatus() {
+        val openedSeries = series
+        val kind = visibleCatalogKind()
+        if (openedSeries != null) {
+            episodes = episodeCache[openedSeries.id].orEmpty()
+            busy = episodeJobs.containsKey(openedSeries.id)
+            notice = episodeErrors[openedSeries.id].orEmpty()
+        } else if (kind != null && source != null) {
+            val key = catalogKey(kind)
+            busy = catalogJobs.containsKey(key)
+            notice = catalogErrors[key].orEmpty()
+        } else {
+            busy = false
+            if (source != null) notice = ""
+        }
+    }
+
+    private fun clearCatalogSession() {
+        generation++
+        catalogSearchJob?.cancel()
+        catalogJobs.values.forEach { it.cancel() }
+        episodeJobs.values.forEach { it.cancel() }
+        catalogJobs.clear(); catalogErrors.clear()
+        episodeJobs.clear(); episodeErrors.clear(); episodeCache.clear()
+        searchIndexes.clear()
+        cache.clear(); liveIndex = emptyMap()
+        movieInfoJob?.cancel(); movieInfoCache.clear()
+        detailsRevision++
+        launchLastChannel = false
+        busy = false; notice = ""
+    }
 
     private fun resetLibraryFilters() {
         librarySort = LibrarySort.PROVIDER
@@ -543,6 +616,8 @@ class MainActivity : AppCompatActivity() {
         header.addView(txt(title, if (isTv) 26 else 22, WHITE, true).apply { maxLines = 2 }, LinearLayout.LayoutParams(0, -2, 1f))
         if (series != null) {
             header.addView(button(if (savedFavorites.containsKey(series!!.id)) "★" else "☆") { series?.let { toggleFavorite(it) } })
+            header.addView(button("↻") { series?.let { fetchEpisodes(it, true) } }
+                .apply { contentDescription = "Dizi bölümlerini yenile" })
             header.addView(button("Geri") { go(Page.SERIES) })
         } else if (pageKind() != null && source != null) header.addView(button("Yenile") { fetch(pageKind()!!, true) })
         add(body, header, bottom = 8)
@@ -551,17 +626,18 @@ class MainActivity : AppCompatActivity() {
             add(body, button("Hesap ekle", true) { pickSourceType() })
             return
         }
-        if (busy) {
+        val snapshot = data()
+        if (busy && snapshot.isEmpty()) {
             add(body, ProgressBar(this).apply { isIndeterminate = true }, dp(42), dp(42), 10)
-            add(body, txt("İçerik yükleniyor…", 15, MUTED))
+            add(body, txt("İçerik ilk kez yükleniyor…", 15, MUTED))
             return
         }
-        val snapshot = data()
         if (snapshot.isEmpty()) {
             add(body, txt(if (page == Page.CONTINUE) "Yarım kalan film ve dizi bölümlerin burada görünecek."
                 else if (page == Page.SERIES && !source!!.xtream) "Bu M3U listesinde dizi bölümü olarak tanınan yayın yok. Sezon grupları için Xtream kullan."
                 else notice.ifBlank { "Bu bölümde gösterilecek içerik yok." }, 15, MUTED), bottom = 12)
-            if (pageKind() != null && series == null) add(body, button("Tekrar yükle") { fetch(pageKind()!!, true) })
+            if (series != null) add(body, button("Tekrar yükle") { series?.let { fetchEpisodes(it, true) } })
+            else if (pageKind() != null) add(body, button("Tekrar yükle") { fetch(pageKind()!!, true) })
             return
         }
 
@@ -647,8 +723,8 @@ class MainActivity : AppCompatActivity() {
         adapter = items
         grid.adapter = items
         body.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
-        var index: LibraryIndex? = null
-        val details = movieInfoCache.mapValues { it.value.second }
+        val indexKey = series?.id ?: pageKind()?.name ?: page.name
+        val session = generation
         fun refresh(immediate: Boolean = false) {
             catalogSearchJob?.cancel()
             val q = query
@@ -656,21 +732,50 @@ class MainActivity : AppCompatActivity() {
             val sort = librarySort
             val kind = libraryKind
             val rating = minimumImdb
-            count.text = "Aranıyor…"
-            catalogSearchJob = lifecycleScope.launch {
-                if (!immediate) delay(220)
-                val ready = index ?: withContext(Dispatchers.Default) {
-                    LibraryIndex.build(snapshot, details)
-                }.also { index = it }
-                val result = withContext(Dispatchers.Default) {
-                    ready.search(q, cat, sort, kind, rating)
-                }
-                if (adapter !== items || playing != null) return@launch
+            fun show(result: List<Media>) {
+                if (adapter !== items || playing != null || session != generation) return
                 items.replace(result)
                 count.text = if (result.isEmpty()) {
                     if (rating > 0) "Bu aralıkta sağlayıcı IMDb puanı bulunan içerik yok."
                     else "Sonuç bulunamadı"
                 } else "${result.size} / ${snapshot.size} içerik"
+            }
+
+            // Opening an already loaded screen does not need a search index.
+            if (q.isBlank() && sort == LibrarySort.PROVIDER && rating <= 0.0) {
+                val result = if (cat == "Tümü" && kind == LibraryKind.ALL) snapshot
+                    else snapshot.filter {
+                        (cat == "Tümü" || it.category == cat) && kind.matches(it.kind)
+                    }
+                show(result)
+                return
+            }
+
+            count.text = "Aranıyor…"
+            val revision = detailsRevision
+            val details = movieInfoCache.mapValues { it.value.second }
+            catalogSearchJob = lifecycleScope.launch {
+                if (!immediate) delay(220)
+                val saved = searchIndexes[indexKey]
+                val ready = if (saved != null && saved.snapshot === snapshot && saved.revision == revision) {
+                    saved.index
+                } else {
+                    val fresh = withContext(Dispatchers.Default) {
+                        LibraryIndex.build(snapshot, details)
+                    }
+                    if (session != generation) return@launch
+                    // Keep at most three large search indexes in RAM.
+                    searchIndexes.remove(indexKey)
+                    if (searchIndexes.size >= 3) {
+                        searchIndexes.keys.firstOrNull()?.let { searchIndexes.remove(it) }
+                    }
+                    searchIndexes[indexKey] = CachedIndex(snapshot, revision, fresh)
+                    fresh
+                }
+                val result = withContext(Dispatchers.Default) {
+                    ready.search(q, cat, sort, kind, rating)
+                }
+                show(result)
             }
         }
         search.addTextChangedListener(object : TextWatcher {
@@ -754,39 +859,99 @@ class MainActivity : AppCompatActivity() {
 
     private fun fetch(kind: Kind, force: Boolean = false) {
         val selected = source ?: return
+        val key = catalogKey(kind)
+        // A screen switch never cancels or duplicates a running catalog download.
+        if (catalogJobs.containsKey(key)) { render(); return }
         if (!force && cache.containsKey(kind)) { render(); return }
-        if (force && kind != Kind.LIVE) movieInfoCache.clear()
-        job?.cancel(); val token = ++generation
-        busy = true; notice = ""; render()
-        job = lifecycleScope.launch {
+        val token = generation
+        catalogErrors.remove(key)
+        val download = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val result = withContext(Dispatchers.IO) {
-                    if (selected.xtream) mapOf(kind to api.load(selected, kind))
+                val (result, newLiveIndex) = withContext(Dispatchers.IO) {
+                    val lists = if (selected.xtream) mapOf(kind to api.load(selected, kind))
                     else api.playlist(selected).groupBy { it.kind }.let { groups ->
-                        listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES).associateWith { kind ->
-                            if (kind == Kind.SERIES) groups[Kind.EPISODE].orEmpty() else groups[kind].orEmpty()
+                        listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES).associateWith { k ->
+                            groups[if (k == Kind.SERIES) Kind.EPISODE else k].orEmpty()
                         }
                     }
+                    lists to lists[Kind.LIVE]?.associateBy { it.id }
                 }
-                if (token != generation) return@launch
+                if (token != generation || source != selected) return@launch
                 cache.putAll(result)
-                liveIndex = cache[Kind.LIVE].orEmpty().associateBy { it.id }
-                notice = ""
+                if (newLiveIndex != null) liveIndex = newLiveIndex
+                result.keys.forEach { searchIndexes.remove(it.name) }
+                if (force && result.keys.any { it != Kind.LIVE }) {
+                    movieInfoCache.clear()
+                    detailsRevision++
+                }
             } catch (e: CancellationException) { throw e }
-              catch (_: Exception) { if (token == generation) notice = "Yayın listesi yüklenemedi. Bağlantıyı ve hesap bilgilerini kontrol et." }
-            finally {
-                if (token == generation) {
-                    busy = false
-                    render()
-                    if (kind == Kind.LIVE && launchLastChannel) {
+              catch (_: Exception) {
+                if (token == generation && source == selected) {
+                    catalogErrors[key] = if (cache.containsKey(kind))
+                        "Liste yenilenemedi; önceki liste gösteriliyor."
+                    else "Yayın listesi yüklenemedi. Bağlantıyı ve hesap bilgilerini kontrol et."
+                }
+            } finally {
+                if (token == generation && source == selected) {
+                    catalogJobs.remove(key)
+                    val visible = visibleCatalogKind()
+                    // Do not rebuild another screen or interrupt playback.
+                    if (visible != null && catalogKey(visible) == key) render()
+                    if (key == Kind.LIVE && launchLastChannel) {
                         launchLastChannel = false
-                        if (page == Page.HOME && foreground && notice.isBlank()) {
+                        if (page == Page.HOME && foreground && catalogErrors[key].isNullOrEmpty()) {
                             lastLive()?.let { startPlayer(it, 0L) }
                         }
                     }
                 }
             }
         }
+        catalogJobs[key] = download
+        render()
+        download.start()
+    }
+
+    private fun fetchEpisodes(media: Media, force: Boolean = false) {
+        val selected = source ?: return
+        val id = media.id
+        if (episodeJobs.containsKey(id)) { render(); return }
+        if (!force && episodeCache.containsKey(id)) {
+            // Touch the entry so recently opened series are retained.
+            episodeCache.remove(id)?.let { episodeCache[id] = it }
+            render(); return
+        }
+        val token = generation
+        episodeErrors.remove(id)
+        val download = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val list = withContext(Dispatchers.IO) { api.episodes(selected, media) }
+                if (token != generation || source != selected) return@launch
+                episodeCache.remove(id)
+                if (episodeCache.size >= 20) {
+                    episodeCache.keys.firstOrNull { it != series?.id }?.let { oldest ->
+                        episodeCache.remove(oldest)
+                        searchIndexes.remove(oldest)
+                    }
+                }
+                episodeCache[id] = list
+                searchIndexes.remove(id)
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) {
+                if (token == generation && source == selected) {
+                    episodeErrors[id] = if (episodeCache.containsKey(id))
+                        "Bölümler yenilenemedi; önceki liste gösteriliyor."
+                    else "Dizi bölümleri yüklenemedi."
+                }
+            } finally {
+                if (token == generation && source == selected) {
+                    episodeJobs.remove(id)
+                    if (series?.id == id) render()
+                }
+            }
+        }
+        episodeJobs[id] = download
+        render()
+        download.start()
     }
 
     private fun canView(media: Media): Boolean {
@@ -799,10 +964,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun lastLive(): Media? {
-        val available = cache[Kind.LIVE].orEmpty()
-        val availableById = available.associateBy { it.id }
         return recent.values.asSequence().filter { it.kind == Kind.LIVE }
-            .mapNotNull { availableById[it.id] }.firstOrNull(::canView)
+            .mapNotNull { liveIndex[it.id] }.firstOrNull(::canView)
     }
 
     private fun settingsPage() {
@@ -1146,7 +1309,9 @@ class MainActivity : AppCompatActivity() {
                 if (movieInfoCache.size >= 120) {
                     movieInfoCache.keys.firstOrNull()?.let { movieInfoCache.remove(it) }
                 }
+                if (source != profile) return@launch
                 movieInfoCache[media.id] = SystemClock.elapsedRealtime() to info
+                detailsRevision++
                 if (movieInfoDialog === dialog && dialog.isShowing) display(info, false)
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) {
@@ -1351,16 +1516,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun activate(profile: Source, preloaded: List<Media>? = null) {
-        job?.cancel(); generation++
-        unlockedProfiles.clear(); guideCache.clear(); movieInfoCache.clear()
+        if (source == profile && preloaded == null) {
+            go(Page.HOME)
+            return
+        }
+        clearCatalogSession()
+        unlockedProfiles.clear(); guideCache.clear()
         source = profile; prefs.edit().putString("active", profile.id).apply()
-        cache.clear()
-        liveIndex = emptyMap()
         if (preloaded != null) cache.putAll(listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES)
             .associateWith { k -> preloaded.filter { it.kind == (if (k == Kind.SERIES) Kind.EPISODE else k) } })
         liveIndex = cache[Kind.LIVE].orEmpty().associateBy { it.id }
         readSaved(); go(Page.HOME)
-        if (preloaded == null) fetch(Kind.LIVE)
     }
 
     private fun removeProfile(profile: Source) {
@@ -1381,9 +1547,11 @@ class MainActivity : AppCompatActivity() {
                 unlockedProfiles.remove(profile.id)
                 guideCache.clear()
                 movieInfoCache.clear()
+                detailsRevision++
                 if (source?.id == profile.id) {
+                    clearCatalogSession()
                     source = profiles.firstOrNull()
-                    cache.clear(); liveIndex = emptyMap(); readSaved()
+                    readSaved()
                     prefs.edit().putString("active", source?.id).apply()
                 }
                 go(Page.PROFILES)
@@ -1479,18 +1647,11 @@ class MainActivity : AppCompatActivity() {
     private fun openMedia(media: Media) {
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         if (media.kind == Kind.SERIES) {
-            val profile = source ?: return
-            job?.cancel(); val token = ++generation
-            page = Page.SERIES; series = media; episodes = emptyList()
-            category = "Tümü"; query = ""; notice = ""; busy = true; resetLibraryFilters(); render()
-            job = lifecycleScope.launch {
-                try {
-                    val list = withContext(Dispatchers.IO) { api.episodes(profile, media) }
-                    if (token == generation) episodes = list
-                } catch (e: CancellationException) { throw e }
-                  catch (_: Exception) { if (token == generation) notice = "Dizi bölümleri yüklenemedi." }
-                finally { if (token == generation) { busy = false; render() } }
-            }
+            if (source == null) return
+            launchLastChannel = false
+            page = Page.SERIES; series = media; episodes = episodeCache[media.id].orEmpty()
+            category = "Tümü"; query = ""; notice = ""; resetLibraryFilters()
+            fetchEpisodes(media)
         } else if (media.url.isNotBlank()) {
             if (media.kind != Kind.LIVE) {
                 val pos = prefs.getLong("position:${media.id}", 0)
@@ -2548,10 +2709,10 @@ class MainActivity : AppCompatActivity() {
         catalogSearchJob?.cancel()
         movieInfoJob?.cancel()
         movieInfoDialog?.dismiss()
-        job?.cancel()
         epgJob?.cancel()
         epgDialog?.dismiss()
         releasePlayer()
+        clearCatalogSession()
         images.shutdownNow()
         super.onDestroy()
     }
