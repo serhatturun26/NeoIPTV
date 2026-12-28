@@ -98,18 +98,23 @@ data class MovieInfo(
     val poster: String = "",
     val imdbRating: String = "",
     val providerRating: String = "",
-    val providerError: Boolean = false
+    val providerError: Boolean = false,
+    val releaseDate: String = ""
 ) {
     fun json() = JSONObject()
         .put("title", title).put("year", year).put("plot", plot)
         .put("genre", genre).put("duration", duration)
         .put("director", director).put("cast", cast).put("poster", poster)
         .put("imdbRating", imdbRating).put("providerRating", providerRating)
+        .put("releaseDate", releaseDate)
 
     companion object {
         private val yearPattern = Regex("""(?<!\d)(?:18|19|20)\d{2}(?!\d)""")
-        private val titleYearPattern = Regex("""\(((?:18|19|20)\d{2})\)\s*$""")
-        private val titleSuffixPattern = Regex("""\s*\((?:18|19|20)\d{2}\)\s*$""")
+        private val titleYearPattern = Regex("""(?:\(((?:18|19|20)\d{2})\)|\[((?:18|19|20)\d{2})])\s*$""")
+        private val titleSuffixPattern = Regex("""\s*(?:\((?:18|19|20)\d{2}\)|\[(?:18|19|20)\d{2}])\s*$""")
+        private val yearToken = Regex("""(?:18|19|20)\d{2}""")
+        private val isoDatePattern = Regex("""^((?:18|19|20)\d{2})[-/](\d{1,2})[-/](\d{1,2})(?:[T ].*)?$""")
+        private val dotDatePattern = Regex("""^(\d{1,2})\.(\d{1,2})\.((?:18|19|20)\d{2})$""")
         private val ratingPattern = Regex("""^(\d+(?:[.,]\d+)?)\s*(?:/\s*(\d+))?$""")
 
         private fun clean(value: String): String = value.trim().takeUnless {
@@ -118,12 +123,32 @@ data class MovieInfo(
 
         private fun year(value: String): String = yearPattern.find(value)?.value.orEmpty()
 
+        // Use standalone year tags or a parenthesized/bracketed year, never
+        // resolutions such as 1920x1080 or arbitrary digits inside a title.
         fun titleYear(raw: String): String {
             for (part in raw.split('|').drop(1)) {
-                val y = year(part)
-                if (y.isNotBlank()) return y
+                val candidate = part.trim().removeSurrounding("(", ")").removeSurrounding("[", "]").trim()
+                if (yearToken.matches(candidate)) return candidate
             }
-            return titleYearPattern.find(raw)?.groupValues?.getOrNull(1).orEmpty()
+            val match = titleYearPattern.find(raw.substringBefore('|').trim()) ?: return ""
+            return match.groupValues[1].ifBlank { match.groupValues[2] }
+        }
+
+        // Store a real day/month only when the provider's format is unambiguous.
+        // ISO and dotted day.month.year are supported; numeric US/EU slash
+        // dates without a leading year are not guessed.
+        fun exactReleaseDate(raw: String): String {
+            val value = raw.trim()
+            val iso = isoDatePattern.matchEntire(value)
+            val dot = dotDatePattern.matchEntire(value)
+            val parts = when {
+                iso != null -> listOf(iso.groupValues[1], iso.groupValues[2], iso.groupValues[3])
+                dot != null -> listOf(dot.groupValues[3], dot.groupValues[2], dot.groupValues[1])
+                else -> return ""
+            }
+            return runCatching {
+                java.time.LocalDate.of(parts[0].toInt(), parts[1].toInt(), parts[2].toInt()).toString()
+            }.getOrDefault("")
         }
 
         fun titleOnly(raw: String): String = raw.substringBefore('|')
@@ -164,7 +189,7 @@ data class MovieInfo(
             val saved = media.metadata ?: MovieInfo()
             return saved.copy(
                 title = saved.title.ifBlank { titleOnly(media.title) },
-                year = saved.year.ifBlank { titleYear(media.title) },
+                year = saved.year.ifBlank { exactReleaseDate(saved.releaseDate).take(4) }.ifBlank { titleYear(media.title) },
                 plot = saved.plot.ifBlank { clean(media.detail) },
                 poster = saved.poster.ifBlank { media.image }
             )
@@ -180,12 +205,23 @@ data class MovieInfo(
             cast = clean(j.optString("cast")),
             poster = clean(j.optString("poster")),
             imdbRating = rating(j.optString("imdbRating"), 10),
-            providerRating = clean(j.optString("providerRating"))
+            providerRating = clean(j.optString("providerRating")),
+            releaseDate = exactReleaseDate(j.optString("releaseDate"))
         )
 
         fun parse(objects: List<JSONObject>, fallback: MovieInfo = MovieInfo()): MovieInfo {
             val rawTitle = field(objects, "name", "title", "o_name", "tvg-name")
-            val rawYear = field(objects, "year", "releasedate", "release_date", "releaseDate")
+            val dateFields = listOf("releasedate", "release_date", "releaseDate",
+                "first_air_date", "firstAirDate", "air_date", "year")
+            val declaredYear = year(field(objects, "year"))
+            val exactDate = dateFields.asSequence().flatMap { key -> objects.asSequence().map { readText(it, key) } }
+                .map(::exactReleaseDate).firstOrNull { it.isNotBlank() }.orEmpty()
+            val fieldYear = dateFields.asSequence().flatMap { key -> objects.asSequence().map { readText(it, key) } }
+                .map(::year).firstOrNull { it.isNotBlank() }.orEmpty()
+            val releaseYear = declaredYear.ifBlank { exactDate.take(4) }.ifBlank { fieldYear }
+                .ifBlank { titleYear(rawTitle) }.ifBlank { fallback.year }
+            val release = exactDate.ifBlank { fallback.releaseDate }
+                .takeIf { releaseYear.isNotBlank() && it.take(4) == releaseYear }.orEmpty()
             val imdb = rating(field(objects, "imdb_rating", "imdbRating", "imdb_score",
                 "imdb-rating", "IMDbRating", "imdb"), 10)
             fun providerScore(scale: Int?, vararg keys: String): ProviderScore? {
@@ -204,7 +240,8 @@ data class MovieInfo(
             }
             return fallback.copy(
                 title = if (rawTitle.isBlank()) fallback.title else titleOnly(rawTitle),
-                year = year(rawYear).ifBlank { titleYear(rawTitle) }.ifBlank { fallback.year },
+                year = releaseYear,
+                releaseDate = release,
                 plot = field(objects, "plot", "description", "overview", "tvg-description")
                     .ifBlank { fallback.plot },
                 genre = field(objects, "genre", "genres", "tvg-genre").ifBlank { fallback.genre },
@@ -408,7 +445,8 @@ class Catalog {
         var movieMetadata = JSONObject()
         val attributePattern = Regex("""([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^\s,]+))""")
         val attributes = listOf("plot", "description", "overview", "tvg-description",
-            "genre", "tvg-genre", "year", "releasedate", "release_date", "duration",
+            "genre", "tvg-genre", "year", "releasedate", "release_date", "releaseDate",
+            "first_air_date", "firstAirDate", "air_date", "duration",
             "runtime", "director", "cast", "actors", "imdb-rating", "imdb_rating",
             "imdbRating", "imdb_score", "imdb", "rating", "score",
             "provider_rating", "provider-rating", "providerRating",
