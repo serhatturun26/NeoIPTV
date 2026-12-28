@@ -40,6 +40,27 @@ data class Source(
     }
 }
 
+// Provider-supplied episode identity. Optional for old saved records and M3U.
+data class EpisodeLink(
+    val seriesStreamId: String,
+    val seriesTitle: String,
+    val season: Int?,
+    val number: Int?
+) {
+    fun label(): String = listOfNotNull(season?.let { "$it. Sezon" },
+        number?.let { "$it. Bölüm" }).joinToString(" • ")
+
+    fun json() = JSONObject().put("seriesStreamId", seriesStreamId)
+        .put("seriesTitle", seriesTitle).put("season", season ?: JSONObject.NULL)
+        .put("number", number ?: JSONObject.NULL)
+
+    companion object {
+        fun from(j: JSONObject) = EpisodeLink(j.optString("seriesStreamId"),
+            j.optString("seriesTitle"), j.optInt("season", -1).takeIf { it >= 0 },
+            j.optInt("number", -1).takeIf { it >= 0 })
+    }
+}
+
 data class Media(
     val id: String,
     val title: String,
@@ -50,17 +71,19 @@ data class Media(
     val streamId: String = "",
     val detail: String = "",
     val hls: Boolean = false,
-    val metadata: MovieInfo? = null
+    val metadata: MovieInfo? = null,
+    val episode: EpisodeLink? = null
 ) {
     fun json() = JSONObject().put("id", id).put("title", title).put("kind", kind.name)
         .put("category", category).put("image", image).put("url", url)
         .put("streamId", streamId).put("detail", detail).put("hls", hls)
-        .apply { metadata?.let { put("metadata", it.json()) } }
+        .apply { metadata?.let { put("metadata", it.json()) }; episode?.let { put("episode", it.json()) } }
     companion object {
         fun from(j: JSONObject) = Media(j.getString("id"), j.getString("title"),
             Kind.valueOf(j.getString("kind")), j.optString("category", "Genel"), j.optString("image"),
             j.optString("url"), j.optString("streamId"), j.optString("detail"), j.optBoolean("hls"),
-            j.optJSONObject("metadata")?.let { MovieInfo.from(it) })
+            j.optJSONObject("metadata")?.let { MovieInfo.from(it) },
+            j.optJSONObject("episode")?.let { EpisodeLink.from(it) })
     }
 }
 
@@ -340,30 +363,35 @@ class Catalog {
     fun episodes(source: Source, series: Media): List<Media> {
         val result = JSONObject(api(source, "get_series_info", "series_id" to series.streamId))
         val episodes = result.opt("episodes")
-        val seasons: List<Pair<String, JSONArray>> = when (episodes) {
+        // Only numeric season keys or explicit fields count as provider metadata.
+        val seasons: List<Pair<Int?, JSONArray>> = when (episodes) {
             is JSONObject -> episodes.keys().asSequence().mapNotNull { key ->
-                episodes.optJSONArray(key)?.let { key to it }
+                episodes.optJSONArray(key)?.let { key.toIntOrNull()?.takeIf { n -> n >= 0 } to it }
             }.toList()
             is JSONArray -> (0 until episodes.length()).mapNotNull { i ->
-                episodes.optJSONArray(i)?.let { (i + 1).toString() to it }
-            }.ifEmpty { listOf("1" to episodes) }
+                episodes.optJSONArray(i)?.let { null to it }
+            } + listOf(null to episodes) // Also supports flat or mixed arrays.
             else -> emptyList()
         }
-        return seasons.sortedBy { it.first.toIntOrNull() ?: Int.MAX_VALUE }.flatMap { (season, contents) ->
-            contents.objects().sortedBy { it.optInt("episode_num", 0) }.mapNotNull { item ->
+        return seasons.flatMap { (groupSeason, contents) ->
+            contents.objects().mapNotNull { item ->
                 val id = item.clean("id")
                 if (id.isBlank()) return@mapNotNull null
-                val number = item.clean("episode_num")
-                val title = item.clean("title", "Bölüm $number")
+                val season = item.clean("season").toIntOrNull()?.takeIf { it >= 0 } ?: groupSeason
+                val number = item.clean("episode_num").toIntOrNull()?.takeIf { it >= 0 }
+                val title = item.clean("title", number?.let { "Bölüm $it" } ?: "Bölüm")
                 val info = item.optJSONObject("info")
                 val ext = item.clean("container_extension", "mp4")
                     .takeIf { it.matches(Regex("[A-Za-z0-9]{1,8}")) } ?: "mp4"
-                Media("${source.id}:EPISODE:$id", title, Kind.EPISODE, "$season. Sezon",
+                Media("${source.id}:EPISODE:$id", title, Kind.EPISODE,
+                    season?.let { "$it. Sezon" } ?: "Sezon bilgisi yok",
                     info?.clean("movie_image", series.image) ?: series.image,
                     stream(source, "series", id, ext), id, info?.clean("plot") ?: "",
-                    ext.equals("m3u8", true), info?.let { MovieInfo.parse(listOf(it)) })
+                    ext.equals("m3u8", true), info?.let { MovieInfo.parse(listOf(it)) },
+                    EpisodeLink(series.streamId, series.title, season, number))
             }
-        }
+        }.distinctBy { it.id }.sortedWith(compareBy<Media> { it.episode?.season ?: Int.MAX_VALUE }
+            .thenBy { it.episode?.number ?: Int.MAX_VALUE })
     }
 
     fun playlist(source: Source): List<Media> {
