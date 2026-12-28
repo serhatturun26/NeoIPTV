@@ -134,6 +134,7 @@ class MainActivity : AppCompatActivity() {
     private val savedFavorites = linkedMapOf<String, Media>()
     private val recent = linkedMapOf<String, Media>()
     private val watchEntries = linkedMapOf<String, WatchEntry>()
+    private val watchedEpisodes = linkedSetOf<String>()
     private var catalogSearchJob: Job? = null
     private var librarySort = LibrarySort.PROVIDER
     private var libraryKind = LibraryKind.ALL
@@ -217,6 +218,7 @@ class MainActivity : AppCompatActivity() {
     private var playerCategory: TextView? = null
     private var playerQuality: TextView? = null
     private var playerPlayPause: TextView? = null
+    private var playerNextEpisode: TextView? = null
     private var playerSeek: SeekBar? = null
     private var playerTime: TextView? = null
     private var seekDragging = false
@@ -1035,11 +1037,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun pickCategory(snapshot: List<Media>, selected: (String) -> Unit) {
         val counts = snapshot.groupingBy { it.category }.eachCount()
-        val names = listOf("Tümü") + counts.keys.filter { it != "Tümü" }.sortedBy { searchKey(it) }
+        val categories = counts.keys.filter { it != "Tümü" }
+        val names = listOf("Tümü") + if (series != null)
+            categories.sortedWith(compareBy<String> { it.substringBefore('.').toIntOrNull() ?: Int.MAX_VALUE }
+                .thenBy { searchKey(it) })
+        else categories.sortedBy { searchKey(it) }
         var visible = names
         val content = col().apply { setPadding(dp(16), dp(8), dp(16), dp(12)) }
         val search = EditText(this).apply {
-            hint = "Kategori ara…"; setSingleLine(true)
+            hint = if (series != null) "Sezon ara…" else "Kategori ara…"; setSingleLine(true)
             setTextColor(WHITE); setHintTextColor(MUTED)
             background = selector(PANEL)
             setPadding(dp(12), dp(10), dp(12), dp(10))
@@ -1063,7 +1069,7 @@ class MainActivity : AppCompatActivity() {
         }
         list.adapter = rows
         add(content, list, -1, (resources.displayMetrics.heightPixels * 0.45f).toInt())
-        val dialog = AlertDialog.Builder(this).setTitle("Kategori seç")
+        val dialog = AlertDialog.Builder(this).setTitle(if (series != null) "Sezon seç" else "Kategori seç")
             .setView(content).setNegativeButton("Kapat", null).create()
         list.setOnItemClickListener { _, _, position, _ ->
             val picked = visible.getOrNull(position) ?: return@setOnItemClickListener
@@ -1127,7 +1133,7 @@ class MainActivity : AppCompatActivity() {
         if (page == Page.GUIDE) add(body, txt("Program listesini görmek için bir kanal seç.", 13, MUTED), bottom = 8)
         val filterRow = row()
         val search = EditText(this).apply {
-            hint = if (page == Page.MOVIES || page == Page.SERIES) "Ad, oyuncu, puan, yıl…" else "İçerik ara…"
+            hint = if (series != null) "Bölüm ara…" else if (page == Page.MOVIES || page == Page.SERIES) "Ad, oyuncu, puan, yıl…" else "İçerik ara…"
             imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             setText(query); setSingleLine(true)
             setTextColor(WHITE); setHintTextColor(MUTED); textSize = 14f
@@ -1135,7 +1141,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(12), dp(8), dp(12), dp(8)); minHeight = dp(46)
         }
         filterRow.addView(search, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
-        val categoryButton = button(if (category == "Tümü") "Kategori ▾" else category) {
+        val categoryButton = button(if (category == "Tümü") { if (series != null) "Sezon ▾" else "Kategori ▾" } else category) {
             pickCategory(snapshot) { chosen ->
                 category = chosen; render()
                 if (isTv) catalogGrid?.requestFocus()
@@ -1149,65 +1155,67 @@ class MainActivity : AppCompatActivity() {
         }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(5) })
         filterRow.addView(categoryButton)
         add(body, filterRow, bottom = 7)
-        val filters = row()
-        val compactFilters = isTv || resources.configuration.screenHeightDp < 440
-        val hasVod = snapshot.any { it.kind != Kind.LIVE }
-        val sortLabel = if (!compactFilters) librarySort.label else when (librarySort) {
-            LibrarySort.PROVIDER -> "Sırala"
-            LibrarySort.NAME_ASC -> "A–Z"
-            LibrarySort.NAME_DESC -> "Z–A"
-            LibrarySort.YEAR_NEWEST -> "En yeni"
-            LibrarySort.YEAR_OLDEST -> "En eski"
-            LibrarySort.SCORE_DESC -> "Puan ↓"
-        }
-        val sortOptions = if (hasVod) LibrarySort.entries else
-            listOf(LibrarySort.PROVIDER, LibrarySort.NAME_ASC, LibrarySort.NAME_DESC)
-        weighted(filters, button("↕  $sortLabel") {
-            AlertDialog.Builder(this).setTitle("Sıralama")
-                .setSingleChoiceItems(sortOptions.map { it.label }.toTypedArray(),
-                    sortOptions.indexOf(librarySort)) { dialog, i ->
-                    librarySort = sortOptions[i]; dialog.dismiss(); render()
-                }.setNegativeButton("Kapat", null).show()
-        }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
-        if (hasVod) weighted(filters, button(if (minimumProviderScore > 0) "Puan ≥ ${minimumProviderScore.toInt()}/10"
-            else if (compactFilters) "Puan ▾" else "Sağlayıcı puanı ▾") {
-            val scores = listOf(0.0, 5.0, 6.0, 7.0, 8.0, 9.0)
-            val labels = scores.map { if (it == 0.0) "Tüm içerikler" else "${it.toInt()} / 10 ve üzeri" }
-            AlertDialog.Builder(this).setTitle("Sağlayıcı puanı (10 üzerinden)")
-                .setSingleChoiceItems(labels.toTypedArray(), scores.indexOf(minimumProviderScore)) { dialog, i ->
-                    minimumProviderScore = scores[i]; dialog.dismiss(); render()
-                }.setNegativeButton("Kapat", null).show()
-        }.apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        }, if (compactFilters) 6 else 0)
-        if (hasVod) {
-            val options = if (compactFilters) filters else row()
-            val yearLabel = if (!compactFilters) {
-                if (libraryYear == LibraryYear.ALL) "Yıl ▾" else libraryYear.label
-            } else when (libraryYear) {
-                LibraryYear.ALL -> "Yıl ▾"
-                LibraryYear.RECENT -> "2020+"
-                LibraryYear.Y2010 -> "2010–19"
-                LibraryYear.Y2000 -> "2000–09"
-                LibraryYear.CLASSIC -> "≤1999"
-                LibraryYear.UNKNOWN -> "Bilinmiyor"
+        if (series == null) {
+            val filters = row()
+            val compactFilters = isTv || resources.configuration.screenHeightDp < 440
+            val hasVod = snapshot.any { it.kind != Kind.LIVE }
+            val sortLabel = if (!compactFilters) librarySort.label else when (librarySort) {
+                LibrarySort.PROVIDER -> "Sırala"
+                LibrarySort.NAME_ASC -> "A–Z"
+                LibrarySort.NAME_DESC -> "Z–A"
+                LibrarySort.YEAR_NEWEST -> "En yeni"
+                LibrarySort.YEAR_OLDEST -> "En eski"
+                LibrarySort.SCORE_DESC -> "Puan ↓"
             }
-            weighted(options, button(yearLabel) {
-                val years = LibraryYear.entries
-                AlertDialog.Builder(this).setTitle("Yayın yılı")
-                    .setSingleChoiceItems(years.map { it.label }.toTypedArray(), years.indexOf(libraryYear)) { dialog, index ->
-                        libraryYear = years[index]; dialog.dismiss(); render()
+            val sortOptions = if (hasVod) LibrarySort.entries else
+                listOf(LibrarySort.PROVIDER, LibrarySort.NAME_ASC, LibrarySort.NAME_DESC)
+            weighted(filters, button("↕  $sortLabel") {
+                AlertDialog.Builder(this).setTitle("Sıralama")
+                    .setSingleChoiceItems(sortOptions.map { it.label }.toTypedArray(),
+                        sortOptions.indexOf(librarySort)) { dialog, i ->
+                        librarySort = sortOptions[i]; dialog.dismiss(); render()
                     }.setNegativeButton("Kapat", null).show()
             }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
-            weighted(options, button(if (compactFilters) "Sıfırla" else "Filtreleri temizle") {
-                resetLibraryFilters(); render()
-            }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, 0)
-            if (!compactFilters) {
-                add(body, filters, bottom = 6)
-                add(body, options, bottom = 6)
+            if (hasVod) weighted(filters, button(if (minimumProviderScore > 0) "Puan ≥ ${minimumProviderScore.toInt()}/10"
+                else if (compactFilters) "Puan ▾" else "Sağlayıcı puanı ▾") {
+                val scores = listOf(0.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+                val labels = scores.map { if (it == 0.0) "Tüm içerikler" else "${it.toInt()} / 10 ve üzeri" }
+                AlertDialog.Builder(this).setTitle("Sağlayıcı puanı (10 üzerinden)")
+                    .setSingleChoiceItems(labels.toTypedArray(), scores.indexOf(minimumProviderScore)) { dialog, i ->
+                        minimumProviderScore = scores[i]; dialog.dismiss(); render()
+                    }.setNegativeButton("Kapat", null).show()
+            }.apply {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }, if (compactFilters) 6 else 0)
+            if (hasVod) {
+                val options = if (compactFilters) filters else row()
+                val yearLabel = if (!compactFilters) {
+                    if (libraryYear == LibraryYear.ALL) "Yıl ▾" else libraryYear.label
+                } else when (libraryYear) {
+                    LibraryYear.ALL -> "Yıl ▾"
+                    LibraryYear.RECENT -> "2020+"
+                    LibraryYear.Y2010 -> "2010–19"
+                    LibraryYear.Y2000 -> "2000–09"
+                    LibraryYear.CLASSIC -> "≤1999"
+                    LibraryYear.UNKNOWN -> "Bilinmiyor"
+                }
+                weighted(options, button(yearLabel) {
+                    val years = LibraryYear.entries
+                    AlertDialog.Builder(this).setTitle("Yayın yılı")
+                        .setSingleChoiceItems(years.map { it.label }.toTypedArray(), years.indexOf(libraryYear)) { dialog, index ->
+                            libraryYear = years[index]; dialog.dismiss(); render()
+                        }.setNegativeButton("Kapat", null).show()
+                }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                weighted(options, button(if (compactFilters) "Sıfırla" else "Filtreleri temizle") {
+                    resetLibraryFilters(); render()
+                }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, 0)
+                if (!compactFilters) {
+                    add(body, filters, bottom = 6)
+                    add(body, options, bottom = 6)
+                } else add(body, filters, bottom = 6)
             } else add(body, filters, bottom = 6)
-        } else add(body, filters, bottom = 6)
+        }
         if (page in listOf(Page.FAVORITES, Page.RECENT, Page.CONTINUE)) {
             val types = LibraryKind.entries.filter { page != Page.CONTINUE || it != LibraryKind.LIVE }
             val typeRow = row()
@@ -1221,7 +1229,7 @@ class MainActivity : AppCompatActivity() {
         val count = txt("İçerikler hazırlanıyor…", 12, MUTED)
         add(body, count, bottom = 6)
         val grid = GridView(this).apply {
-            numColumns = GridView.AUTO_FIT
+            numColumns = if (series != null) 1 else GridView.AUTO_FIT
             columnWidth = dp(if (page == Page.LIVE || page == Page.GUIDE) { if (isTv) 174 else 145 } else { if (isTv) 142 else 132 })
             stretchMode = GridView.STRETCH_COLUMN_WIDTH
             horizontalSpacing = dp(9); verticalSpacing = dp(9)
@@ -1236,6 +1244,7 @@ class MainActivity : AppCompatActivity() {
                     when {
                         page == Page.GUIDE -> showEpg(it)
                         page == Page.CONTINUE -> resumeEntry(it)
+                        series != null && it.kind == Kind.EPISODE -> openMedia(it)
                         it.kind in listOf(Kind.MOVIE, Kind.SERIES, Kind.EPISODE) -> cinemaDetails(it)
                         else -> openMedia(it)
                     }
@@ -1247,7 +1256,8 @@ class MainActivity : AppCompatActivity() {
         }
         catalogGrid = grid
         gridBrowseKey = browseKey()
-        val items = MediaAdapter()
+        val episodeRows = series != null
+        val items = MediaAdapter(episodeRows)
         adapter = items
         grid.adapter = items
         body.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -1269,7 +1279,7 @@ class MainActivity : AppCompatActivity() {
                 grid.isEnabled = true
                 gridBrowseFilters = filters
                 count.text = if (result.isEmpty()) "Sonuç bulunamadı • filtreleri değiştirebilirsin."
-                    else "${result.size} / ${snapshot.size} içerik"
+                    else "${result.size} / ${snapshot.size} " + if (episodeRows) "bölüm" else "içerik"
                 if (result.isNotEmpty()) {
                     val found = previous?.itemId?.let { id -> result.indexOfFirst { it.id == id } } ?: -1
                     val position = if (found >= 0) found else (previous?.position ?: 0).coerceIn(0, result.lastIndex)
@@ -1278,6 +1288,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            if (episodeRows) {
+                val words = searchKey(q).split(' ').filter { it.isNotBlank() }
+                val result = snapshot.filter { media ->
+                    val searchable = searchKey(listOf(media.title, media.category,
+                        media.episode?.label().orEmpty()).joinToString(" "))
+                    (cat == "Tümü" || media.category == cat) && words.all { searchable.contains(it) }
+                }
+                show(result)
+                return
+            }
             if (q.isBlank() && sort == LibrarySort.PROVIDER && rating <= 0.0 && year == LibraryYear.ALL) {
                 if (cat == "Tümü" && kind == LibraryKind.ALL) { show(snapshot); return }
                 if (snapshot.size <= 3000) {
@@ -1339,7 +1359,7 @@ class MainActivity : AppCompatActivity() {
         refresh(true)
     }
 
-    private inner class MediaAdapter : BaseAdapter() {
+    private inner class MediaAdapter(private val episodeRows: Boolean = false) : BaseAdapter() {
         private var items: List<Media> = emptyList()
         fun replace(value: List<Media>) { items = value; notifyDataSetChanged() }
         override fun getCount() = items.size
@@ -1347,6 +1367,7 @@ class MainActivity : AppCompatActivity() {
         override fun getItemId(position: Int) = position.toLong()
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val media = items[position]
+            if (episodeRows) return episodeRow(media, convertView)
             val card = (convertView as? LinearLayout) ?: col().apply {
                 background = shape(PANEL, 10)
                 setPadding(dp(5), dp(5), dp(5), dp(7))
@@ -1382,6 +1403,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun episodeRow(media: Media, convertView: View?): View {
+        val card = (convertView as? LinearLayout) ?: row().apply {
+            background = shape(PANEL, 12)
+            setPadding(dp(8), dp(8), dp(12), dp(8))
+            gravity = Gravity.CENTER_VERTICAL
+            val art = FrameLayout(this@MainActivity).apply {
+                background = shape(PANEL2, 9); clipToOutline = true
+                addView(txt("▶", 24, LAVENDER, true).apply { gravity = Gravity.CENTER },
+                    FrameLayout.LayoutParams(-1, -1))
+                addView(ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP },
+                    FrameLayout.LayoutParams(-1, -1))
+            }
+            addView(art, LinearLayout.LayoutParams(dp(if (isTv) 148 else 108), dp(if (isTv) 86 else 70))
+                .apply { marginEnd = dp(12) })
+            val details = col()
+            add(details, txt("", 11, LAVENDER, true).apply { maxLines = 1 }, bottom = 3)
+            add(details, txt("", if (isTv) 18 else 15, WHITE, true).apply {
+                maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+            }, bottom = 4)
+            add(details, txt("", 12, MUTED).apply { maxLines = 1 }, bottom = 4)
+            add(details, watchBar(), -1, dp(4))
+            addView(details, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(txt("›", 26, LAVENDER, true).apply { setPadding(dp(10), 0, 0, 0) })
+        }
+        val image = (card.getChildAt(0) as FrameLayout).getChildAt(1) as ImageView
+        loadImage(image, media.image)
+        val details = card.getChildAt(1) as LinearLayout
+        val entry = watchEntries[media.id]
+        val watched = media.id in watchedEpisodes
+        (details.getChildAt(0) as TextView).text = media.episode?.label()?.ifBlank { media.category } ?: media.category
+        (details.getChildAt(1) as TextView).text = (if (savedFavorites.containsKey(media.id)) "★ " else "") + media.title
+        (details.getChildAt(2) as TextView).text = entry?.remainingLabel() ?: entry?.label()
+            ?: if (watched) "✓ İzlendi" else "İzle"
+        val progress = details.getChildAt(3) as ProgressBar
+        progress.progress = entry?.percent() ?: if (watched) 100 else 0
+        progress.visibility = if (watched || entry?.percent() != null) View.VISIBLE else View.INVISIBLE
+        return card
+    }
+
     private fun loadImage(target: ImageView, address: String) {
         if (target.tag == address && target.drawable != null) return
         target.tag = address
@@ -1397,7 +1457,7 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.2").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.3").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -1553,14 +1613,16 @@ class MainActivity : AppCompatActivity() {
         download.start()
     }
 
-    private fun fetchEpisodes(media: Media, force: Boolean = false) {
+    private fun fetchEpisodes(media: Media, force: Boolean = false, display: Boolean = true) {
         val selected = source ?: return
         val id = media.id
-        if (episodeJobs.containsKey(id)) { render(); return }
+        if (episodeJobs.containsKey(id)) { if (display) render(); return }
         if (!force && episodeCache.containsKey(id)) {
             // Touch the entry so recently opened series are retained.
             episodeCache.remove(id)?.let { episodeCache[id] = it }
-            render(); return
+            if (display) render()
+            refreshNextEpisode()
+            return
         }
         val token = generation
         episodeErrors.remove(id)
@@ -1587,12 +1649,13 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 if (token == generation && source == selected) {
                     episodeJobs.remove(id)
-                    if (series?.id == id) render()
+                    if (series?.id == id && playing == null) render()
+                    refreshNextEpisode()
                 }
             }
         }
         episodeJobs[id] = download
-        render()
+        if (display) render()
         download.start()
     }
 
@@ -1696,7 +1759,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.2", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.3", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -2443,6 +2506,7 @@ class MainActivity : AppCompatActivity() {
                             original.user != profile.user || original.password != profile.password)) {
                             vault.remove("favorites:${profile.id}")
                             vault.remove("recent:${profile.id}")
+                            vault.remove("watched:${profile.id}")
                         }
                         val preloadedAt = if (initial != null) System.currentTimeMillis() else 0L
                         val preloadSaved = if (initial != null) withContext(Dispatchers.IO) {
@@ -2495,6 +2559,7 @@ class MainActivity : AppCompatActivity() {
                 vault.remove("favorites:${profile.id}"); vault.remove("recent:${profile.id}")
                 vault.remove("pin:${profile.id}")
                 vault.remove("continue:${profile.id}")
+                vault.remove("watched:${profile.id}")
                 settings.setLockedCategories(profile.id, emptySet())
                 unlockedProfiles.remove(profile.id)
                 guideCache.clear()
@@ -2511,7 +2576,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun readSaved() {
-        savedFavorites.clear(); recent.clear(); watchEntries.clear()
+        savedFavorites.clear(); recent.clear(); watchEntries.clear(); watchedEpisodes.clear()
         val s = source ?: return
         fun read(name: String, target: MutableMap<String, Media>) {
             runCatching {
@@ -2520,6 +2585,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         read("favorites", savedFavorites); read("recent", recent)
+        runCatching {
+            val array = JSONArray(vault.get("watched:${s.id}") ?: "[]")
+            for (i in 0 until array.length()) {
+                val id = array.optString(i)
+                if (id.startsWith("${s.id}:")) watchedEpisodes.add(id)
+            }
+        }
         val saved = runCatching { vault.get("continue:${s.id}") }.getOrNull()
         if (saved != null) {
             runCatching {
@@ -2594,12 +2666,33 @@ class MainActivity : AppCompatActivity() {
         if (playing == null) render()
     }
 
+    private fun setEpisodeWatched(media: Media, watched: Boolean) {
+        val profile = source ?: return
+        if (media.kind != Kind.EPISODE || !media.id.startsWith("${profile.id}:")) return
+        val changed = if (watched) {
+            val added = watchedEpisodes.add(media.id)
+            while (watchedEpisodes.size > 5000) watchedEpisodes.remove(watchedEpisodes.first())
+            added
+        } else watchedEpisodes.remove(media.id)
+        if (watched) {
+            prefs.edit().remove("position:${media.id}").apply()
+            if (watchEntries.remove(media.id) != null) saveWatchEntries()
+        }
+        if (changed) runCatching {
+            vault.put("watched:${profile.id}", JSONArray().apply {
+                watchedEpisodes.forEach { put(it) }
+            }.toString())
+        }.onFailure { toast("İzleme durumu kaydedilemedi.") }
+        if (playing == null) render()
+    }
+
     private fun mediaOptions(media: Media) {
         val options = mutableListOf(if (media.kind == Kind.SERIES) "Bölümleri aç" else "Oynat",
             if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle")
         if (media.kind == Kind.LIVE) options.add("Yayın rehberi")
         if (media.kind != Kind.LIVE) options.add("İçerik bilgisi")
         if (watchEntries.containsKey(media.id)) options.add("Devam listesinden kaldır")
+        if (media.kind == Kind.EPISODE) options.add(if (media.id in watchedEpisodes) "İzlendi işaretini kaldır" else "İzlendi olarak işaretle")
         AlertDialog.Builder(this).setTitle(media.title).setItems(options.toTypedArray()) { _, index ->
             when (options[index]) {
                 "Oynat", "Bölümleri aç" -> openMedia(media)
@@ -2607,6 +2700,8 @@ class MainActivity : AppCompatActivity() {
                 "Yayın rehberi" -> showEpg(media)
                 "İçerik bilgisi" -> cinemaDetails(media)
                 "Devam listesinden kaldır" -> removeWatchEntry(media)
+                "İzlendi olarak işaretle" -> setEpisodeWatched(media, true)
+                "İzlendi işaretini kaldır" -> setEpisodeWatched(media, false)
             }
         }.show()
     }
@@ -2958,11 +3053,73 @@ class MainActivity : AppCompatActivity() {
             it.visibility = if (media.image.isBlank()) View.GONE else View.VISIBLE
             loadImage(it, media.image)
         }
-        playerCategory?.text = media.category
+        playerCategory?.text = media.episode?.let {
+            listOf(it.seriesTitle, it.label()).filter { part -> part.isNotBlank() }.joinToString(" • ")
+        }?.ifBlank { media.category } ?: media.category
         playerFavorite?.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
         playerStatus?.text = "Bağlanıyor…"
         playerQuality?.text = "—"
         playerStatus?.background = shape(0xD82B354B.toInt(), 7)
+    }
+
+    private fun episodeParent(media: Media): Media? {
+        val profile = source ?: return null
+        val link = media.episode ?: return null
+        if (media.kind != Kind.EPISODE || !profile.xtream || link.seriesStreamId.isBlank() ||
+            !media.id.startsWith("${profile.id}:EPISODE:")) return null
+        return Media("${profile.id}:SERIES:${link.seriesStreamId}", link.seriesTitle,
+            Kind.SERIES, image = media.image, streamId = link.seriesStreamId)
+    }
+
+    private fun enrichedEpisode(media: Media): Media {
+        if (media.kind != Kind.EPISODE || media.episode != null) return media
+        return episodeCache.values.asSequence().flatMap { it.asSequence() }
+            .firstOrNull { it.id == media.id } ?: media
+    }
+
+    private fun nextEpisode(current: Media): Media? {
+        val parent = episodeParent(current) ?: return null
+        val link = current.episode ?: return null
+        val season = link.season ?: return null
+        val number = link.number ?: return null
+        val entries = episodeCache[parent.id] ?: return null
+        // Ambiguous duplicate numbering or unnumbered items must not be guessed.
+        // Use the next explicitly numbered item from the same provider series only.
+        if (entries.none { it.id == current.id && it.episode?.season == season &&
+                it.episode?.number == number }) return null
+        val candidates = entries.filter { it.episode?.seriesStreamId == link.seriesStreamId }
+        if (candidates.any { it.episode?.season == null || it.episode?.number == null }) return null
+        val groups = candidates.groupBy { it.episode?.season to it.episode?.number }
+        if (groups.values.any { it.size > 1 }) return null
+        return candidates.firstOrNull {
+            val next = it.episode
+            val nextSeason = next?.season
+            val nextNumber = next?.number
+            nextSeason != null && nextNumber != null &&
+                (nextSeason > season || (nextSeason == season && nextNumber > number))
+        }?.takeIf { it.url.isNotBlank() && canView(it) }
+    }
+
+    private fun refreshNextEpisode() {
+        val button = playerNextEpisode ?: return
+        val current = playing
+        val next = current?.let { nextEpisode(it) }
+        // Do not leave remote focus on a disappearing control.
+        if (next == null && button.hasFocus()) primaryControl?.requestFocus()
+        button.visibility = if (next != null) View.VISIBLE else View.GONE
+        button.isEnabled = next != null
+        button.contentDescription = next?.let {
+            "Sonraki bölüm: ${it.episode?.label().orEmpty()} ${it.title}"
+        } ?: "Sonraki bölüm"
+    }
+
+    private fun advanceEpisode() {
+        val current = playing ?: return
+        val exo = player ?: return
+        val target = nextEpisode(current) ?: return
+        savePosition()
+        prepareMedia(exo, target, resumePosition(target))
+        showControls()
     }
 
     private fun prepareMedia(exo: ExoPlayer, media: Media, position: Long) {
@@ -2983,6 +3140,10 @@ class MainActivity : AppCompatActivity() {
         exo.setMediaItem(item)
         if (position > 0 && media.kind != Kind.LIVE) exo.seekTo(position)
         exo.prepare(); exo.play()
+        refreshNextEpisode()
+        episodeParent(media)?.let { parent ->
+            if (!episodeCache.containsKey(parent.id)) fetchEpisodes(parent, display = false)
+        }
     }
 
     private fun switchLive(media: Media) {
@@ -2995,7 +3156,8 @@ class MainActivity : AppCompatActivity() {
         showZapInfo()
     }
 
-    private fun startPlayer(media: Media, position: Long) {
+    private fun startPlayer(requestedMedia: Media, position: Long) {
+        val media = enrichedEpisode(requestedMedia)
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         rememberBrowse()
@@ -3036,7 +3198,14 @@ class MainActivity : AppCompatActivity() {
                 if (state == Player.STATE_ENDED) {
                     showControls()
                     if (current.kind == Kind.LIVE) scheduleRetry(exo, current, "Yayın sona erdi")
-                    else savePosition()
+                    else {
+                        savePosition()
+                        if (current.kind == Kind.EPISODE && positionPlayable) {
+                            setEpisodeWatched(current, true)
+                            playerStatus?.text = "Bölüm tamamlandı"
+                        }
+                        refreshNextEpisode()
+                    }
                 } else scheduleHide()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -3172,8 +3341,9 @@ class MainActivity : AppCompatActivity() {
             playerStatus?.let { if (it.text.toString() != label) it.text = label }
         }
         if (media.kind == Kind.LIVE) return
-        playerPlayPause?.text = if (p.playWhenReady) "Ⅱ" else "▶"
-        playerPlayPause?.contentDescription = if (p.playWhenReady) "Duraklat" else "Oynat"
+        val active = p.playWhenReady && p.playbackState != Player.STATE_ENDED
+        playerPlayPause?.text = if (active) "Ⅱ" else "▶"
+        playerPlayPause?.contentDescription = if (active) "Duraklat" else "Oynat"
         val duration = p.duration
         val seekable = p.isCurrentMediaItemSeekable && duration > 0L
         playerSeek?.isEnabled = seekable
@@ -3188,7 +3358,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun togglePlayback() {
         val p = player ?: return
-        if (p.playWhenReady) {
+        if (p.playbackState == Player.STATE_ENDED) {
+            p.seekToDefaultPosition()
+            p.play()
+        } else if (p.playWhenReady) {
             retryTask?.let(handler::removeCallbacks); retryTask = null
             bufferingSince = 0L; stableSince = 0L
             p.pause()
@@ -3323,6 +3496,7 @@ class MainActivity : AppCompatActivity() {
         playerSeek = null
         playerTime = null
         playerPlayPause = null
+        playerNextEpisode = null
         val container = FrameLayout(this)
         container.setBackgroundColor(Color.BLACK)
         playerFrame = container
@@ -3494,6 +3668,12 @@ class MainActivity : AppCompatActivity() {
                         it.seekTo((it.currentPosition + 10000L).coerceAtMost(it.duration))
                 }
             }, 0)
+            if (media.kind == Kind.EPISODE) {
+                val next = playerButton("Sonraki ▶", "Sonraki bölüm") { advanceEpisode() }
+                playerNextEpisode = next
+                next.visibility = View.GONE
+                weighted(transport, next, 0)
+            }
             add(bottom, transport, bottom = 8)
         }
 
@@ -3527,8 +3707,11 @@ class MainActivity : AppCompatActivity() {
         setContentView(container)
         immersive(true)
         updatePlaybackLabels(media)
+        refreshNextEpisode()
         val p = player
-        if (p != null && p.playbackState == Player.STATE_READY) {
+        if (p != null && p.playbackState == Player.STATE_ENDED && media.kind == Kind.EPISODE) {
+            playerStatus?.text = "Bölüm tamamlandı"
+        } else if (p != null && p.playbackState == Player.STATE_READY) {
             playerStatus?.text = if (media.kind == Kind.LIVE) "CANLI" else "Oynatılıyor"
             if (media.kind == Kind.LIVE) playerStatus?.background = shape(0xFFC43251.toInt(), 7)
         }
@@ -3760,7 +3943,7 @@ class MainActivity : AppCompatActivity() {
         playerFrame = null
         tapSurface = null
         overlayTop = null; overlayBottom = null; primaryControl = null
-        playerCategory = null; playerQuality = null; playerPlayPause = null
+        playerCategory = null; playerQuality = null; playerPlayPause = null; playerNextEpisode = null
         playerSeek = null; playerTime = null; seekDragging = false
         consumedRevealKey = -1
         playerVideo?.player = null
