@@ -92,12 +92,36 @@ class MainActivity : AppCompatActivity() {
     private var playerFavorite: TextView? = null
     private var playerVideo: PlayerView? = null
     private var zapChannels: List<Media> = emptyList()
-    private var channelPicker: AlertDialog? = null
+    private var playerFrame: FrameLayout? = null
+    private var tapSurface: View? = null
+    private var channelPanel: View? = null
+    private var overlayTop: View? = null
+    private var overlayBottom: View? = null
+    private var primaryControl: View? = null
+    private var playerCategory: TextView? = null
+    private var playerQuality: TextView? = null
+    private var playerPlayPause: TextView? = null
+    private var playerSeek: SeekBar? = null
+    private var playerTime: TextView? = null
+    private var seekDragging = false
+    private var controlsHidden = false
+    private var pictureMode = 0
+    private var consumedRevealKey = -1
+    private var playerLayoutOrientation = Configuration.ORIENTATION_UNDEFINED
+
+    private val hideControlsTask = Runnable { hideControls() }
+
+    private val progressTask = object : Runnable {
+        override fun run() {
+            if (player == null || playing == null) return
+            refreshPlayerInfo()
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
     private var retryCount = 0
     private var retryTask: Runnable? = null
     private var wasPlayingBeforeStop = false
-    private var cinema = false
-    private var cinemaControls: List<View> = emptyList()
     private var isTv = false
     private lateinit var root: LinearLayout
     private lateinit var body: LinearLayout
@@ -108,24 +132,37 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         val mode = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+
         isTv = mode.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature("android.software.leanback")
+
         if (isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+
         window.statusBarColor = BG
         window.navigationBarColor = BG
+
         vault = Vault(this)
+
         try {
             vault.get("profiles")?.let { raw ->
                 val array = JSONArray(raw)
-                for (i in 0 until array.length()) profiles.add(Source.from(array.getJSONObject(i)))
+                for (i in 0 until array.length()) {
+                    profiles.add(Source.from(array.getJSONObject(i)))
+                }
             }
         } catch (_: Exception) {
             notice = "Kayıtlı hesaplar okunamadı. Yeniden hesap ekleyebilirsin."
         }
-        source = profiles.firstOrNull { it.id == prefs.getString("active", "") } ?: profiles.firstOrNull()
+
+        source = profiles.firstOrNull {
+            it.id == prefs.getString("active", "")
+        } ?: profiles.firstOrNull()
+
         readSaved()
         immersive(false)
+
         if (source != null) fetch(Kind.LIVE) else render()
     }
 
@@ -133,14 +170,17 @@ class MainActivity : AppCompatActivity() {
 
     private fun txt(value: String, size: Int = 15, color: Int = WHITE, bold: Boolean = false) =
         TextView(this).apply {
-            text = value; textSize = size.toFloat(); setTextColor(color)
+            text = value
+            textSize = size.toFloat()
+            setTextColor(color)
             if (bold) typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER_VERTICAL
         }
 
     private fun shape(color: Int, radius: Int = 12, stroke: Int? = null): GradientDrawable =
         GradientDrawable().apply {
-            setColor(color); cornerRadius = dp(radius).toFloat()
+            setColor(color)
+            cornerRadius = dp(radius).toFloat()
             if (stroke != null) setStroke(dp(2), stroke)
         }
 
@@ -157,7 +197,8 @@ class MainActivity : AppCompatActivity() {
             minHeight = dp(if (isTv) 52 else 44)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = selector(if (filled) PURPLE else PANEL)
-            isClickable = true; isFocusable = true
+            isClickable = true
+            isFocusable = true
             setOnClickListener { onClick() }
         }
 
@@ -194,15 +235,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun render() {
         if (playing != null || isFinishing || isDestroyed) return
-        catalogGrid = null; adapter = null; navSelected = null
+
+        catalogGrid = null
+        adapter = null
+        navSelected = null
+
         root = col().apply { setBackgroundColor(BG) }
 
         val header = row().apply {
             setPadding(dp(16), dp(12), dp(16), dp(8))
         }
 
-        val brand = txt("NEO", 25, WHITE, true)
-        header.addView(brand)
+        header.addView(txt("NEO", 25, WHITE, true))
         header.addView(txt(" IPTV", 25, LAVENDER, true))
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
@@ -231,8 +275,10 @@ class MainActivity : AppCompatActivity() {
                 val b = button("${p.glyph}  ${p.label}", p == page) {
                     go(p)
                 }
+
                 b.gravity = Gravity.CENTER_VERTICAL
                 add(side, b, bottom = 7)
+
                 if (p == page) navSelected = b
             }
 
@@ -240,6 +286,7 @@ class MainActivity : AppCompatActivity() {
                 isFillViewport = true
                 addView(side)
             }
+
             content.addView(sidebar, LinearLayout.LayoutParams(dp(190), -1))
         }
 
@@ -249,9 +296,11 @@ class MainActivity : AppCompatActivity() {
 
         status = txt("", 13, MUTED).apply { maxLines = 2 }
         updateStatus()
+
         if (notice.isNotBlank() || busy) add(main, status, bottom = 8)
 
         body = col()
+
         main.addView(body, LinearLayout.LayoutParams(-1, 0, 1f))
 
         content.addView(
@@ -269,7 +318,6 @@ class MainActivity : AppCompatActivity() {
             }
 
             listOf(Page.HOME, Page.LIVE, Page.MOVIES, Page.SERIES, Page.FAVORITES).forEach { p ->
-
                 val label = when (p) {
                     Page.HOME -> "Ana"
                     Page.LIVE -> "TV"
@@ -329,6 +377,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         body.addView(scroll, LinearLayout.LayoutParams(-1, -1))
+
         return inner
     }
 
@@ -338,13 +387,10 @@ class MainActivity : AppCompatActivity() {
         val hero = col().apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(22), dp(20), dp(22), dp(20))
+
             background = GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                intArrayOf(
-                    Color.rgb(66,52,133),
-                    Color.rgb(25,33,61),
-                    BG
-                )
+                intArrayOf(Color.rgb(66,52,133), Color.rgb(25,33,61), BG)
             ).apply {
                 cornerRadius = dp(20).toFloat()
             }
@@ -353,9 +399,7 @@ class MainActivity : AppCompatActivity() {
         add(hero, txt(
             if (source == null) "Yayınlarını keşfet"
             else "Hoş geldin, ${source!!.name}",
-            if (isTv) 32 else 26,
-            WHITE,
-            true
+            if (isTv) 32 else 26, WHITE, true
         ))
 
         add(hero, txt(
@@ -372,8 +416,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         hero.addView(heroAction, LinearLayout.LayoutParams(if (isTv) dp(220) else -1, -2))
-        add(inner, hero, bottom = 18)
 
+        add(inner, hero, bottom = 18)
         line(inner, "İçerik", 20)
         gap(inner)
 
@@ -407,8 +451,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tools = row()
+
         weighted(tools, button("▦  TV Rehberi") { go(Page.GUIDE) })
         weighted(tools, button("⚙  Hesaplar") { go(Page.PROFILES) }, 0)
+
         add(inner, tools, bottom = 12)
 
         val categories = cache[Kind.LIVE].orEmpty().map { it.category }.distinct().take(8)
@@ -419,6 +465,7 @@ class MainActivity : AppCompatActivity() {
 
             categories.chunked(if (isTv) 4 else 2).forEach { chunk ->
                 val row = row()
+
                 chunk.forEach { name ->
                     weighted(row, button(name) {
                         go(Page.LIVE)
@@ -430,11 +477,13 @@ class MainActivity : AppCompatActivity() {
                         ellipsize = android.text.TextUtils.TruncateAt.END
                     })
                 }
+
                 add(inner, row, bottom = 6)
             }
         }
 
         gap(inner, 8)
+
         val heading = row()
 
         heading.addView(
@@ -443,6 +492,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         heading.addView(button("Tümü") { go(Page.RECENT) })
+
         add(inner, heading, bottom = 8)
 
         if (recent.isEmpty()) {
@@ -468,10 +518,13 @@ class MainActivity : AppCompatActivity() {
             loadImage(image, media.image)
 
             val info = col()
+
             add(info, txt(media.title, 15, WHITE, true).apply { maxLines = 1 })
             add(info, txt(media.category, 12, MUTED))
+
             r.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
             r.addView(txt("▶", 18, LAVENDER))
+
             add(inner, r, bottom = 6)
         }
     }
@@ -488,11 +541,10 @@ class MainActivity : AppCompatActivity() {
         notice = ""
 
         val kind = pageKind()
+
         if (kind != null && source != null && !cache.containsKey(kind)) {
             fetch(kind)
-        } else {
-            render()
-        }
+        } else render()
     }
 
     private fun pageKind(): Kind? = when (page) {
@@ -530,8 +582,11 @@ class MainActivity : AppCompatActivity() {
             ) {
                 series?.let { toggleFavorite(it) }
             })
+
             header.addView(button("Geri") { go(Page.SERIES) })
+
         } else if (pageKind() != null && source != null) {
+
             header.addView(button("Yenile") {
                 fetch(pageKind()!!, true)
             })
@@ -546,7 +601,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (busy) {
-            add(body, ProgressBar(this).apply { isIndeterminate = true }, dp(42), dp(42), 10)
+            add(body, ProgressBar(this).apply {
+                isIndeterminate = true
+            }, dp(42), dp(42), 10)
+
             add(body, txt("İçerik yükleniyor…", 15, MUTED))
             return
         }
@@ -594,6 +652,7 @@ class MainActivity : AppCompatActivity() {
             if (category == "Tümü") "Kategori ▾" else category
         ) {
             val all = listOf("Tümü") + data().map { it.category }.distinct().sorted()
+
             AlertDialog.Builder(this)
                 .setTitle("Kategori seç")
                 .setItems(all.toTypedArray()) { _, i ->
@@ -642,6 +701,7 @@ class MainActivity : AppCompatActivity() {
         catalogGrid = grid
 
         val items = MediaAdapter()
+
         adapter = items
         grid.adapter = items
 
@@ -728,7 +788,9 @@ class MainActivity : AppCompatActivity() {
                 })
             )
 
-            image.scaleType = if (isPoster) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
+            image.scaleType =
+                if (isPoster) ImageView.ScaleType.CENTER_CROP
+                else ImageView.ScaleType.FIT_CENTER
 
             (card.getChildAt(1) as TextView).text =
                 (if (savedFavorites.containsKey(media.id)) "★ " else "") + media.title
@@ -736,6 +798,7 @@ class MainActivity : AppCompatActivity() {
             (card.getChildAt(2) as TextView).text = media.category
 
             loadImage(image, media.image)
+
             return card
         }
     }
@@ -767,6 +830,7 @@ class MainActivity : AppCompatActivity() {
                     ) return@use
 
                     val buffer = body.source()
+
                     if (buffer.request(3L * 1024 * 1024 + 1)) return@use
 
                     val bytes = buffer.readByteArray()
@@ -777,8 +841,10 @@ class MainActivity : AppCompatActivity() {
 
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
 
-                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
-                        bounds.outWidth > 20000 || bounds.outHeight > 20000
+                    if (bounds.outWidth <= 0 ||
+                        bounds.outHeight <= 0 ||
+                        bounds.outWidth > 20000 ||
+                        bounds.outHeight > 20000
                     ) return@use
 
                     var sample = 1
@@ -789,7 +855,9 @@ class MainActivity : AppCompatActivity() {
 
                     val bitmap = BitmapFactory.decodeByteArray(
                         bytes, 0, bytes.size,
-                        BitmapFactory.Options().apply { inSampleSize = sample }
+                        BitmapFactory.Options().apply {
+                            inSampleSize = sample
+                        }
                     ) ?: return@use
 
                     cacheImages.put(address, bitmap)
@@ -800,8 +868,9 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                 }
+
             } catch (_: Exception) {
-                // Logo yüklenemediğinde uygulamayı durdurma.
+                // Logo yüklenemedi.
             }
         }
     }
@@ -815,6 +884,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         job?.cancel()
+
         val token = ++generation
 
         busy = true
@@ -843,10 +913,12 @@ class MainActivity : AppCompatActivity() {
 
             } catch (e: CancellationException) {
                 throw e
+
             } catch (_: Exception) {
                 if (token == generation) {
                     notice = "Yayın listesi yüklenemedi. Bağlantıyı ve hesap bilgilerini kontrol et."
                 }
+
             } finally {
                 if (token == generation) {
                     busy = false
@@ -871,12 +943,14 @@ class MainActivity : AppCompatActivity() {
         }
 
         profiles.forEach { profile ->
+
             val card = col().apply {
                 background = shape(PANEL, 14)
                 setPadding(dp(14), dp(12), dp(14), dp(12))
             }
 
             add(card, txt(profile.name, 19, WHITE, true))
+
             add(card, txt(
                 if (profile.xtream) "Xtream Codes" else "M3U / M3U8",
                 13, MUTED
@@ -918,23 +992,20 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Yayın kaynağı ekle")
             .setItems(arrayOf("Xtream Codes", "M3U / M3U8 URL")) { _, i ->
                 sourceForm(i == 0)
-            }
-            .show()
+            }.show()
     }
 
     private fun sourceForm(xtream: Boolean, original: Source? = null) {
+
         val fields = col().apply {
             setPadding(dp(20), dp(12), dp(20), dp(4))
         }
 
-        fun field(
-            hint: String,
-            value: String,
-            type: Int = InputType.TYPE_CLASS_TEXT
-        ): EditText {
+        fun field(hint: String, value: String, type: Int = InputType.TYPE_CLASS_TEXT): EditText {
             add(fields, txt(hint, 12, MUTED), bottom = 3)
 
             val edit = EditText(this@MainActivity)
+
             edit.setSingleLine(true)
             edit.inputType = type
             edit.setText(value)
@@ -943,6 +1014,7 @@ class MainActivity : AppCompatActivity() {
             edit.background = selector(PANEL)
 
             this@MainActivity.add(fields, edit, -1, dp(48), 10)
+
             return edit
         }
 
@@ -957,17 +1029,16 @@ class MainActivity : AppCompatActivity() {
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         )
 
-        val username = if (xtream) {
-            field("Kullanıcı adı", original?.user.orEmpty())
-        } else null
+        val username =
+            if (xtream) field("Kullanıcı adı", original?.user.orEmpty())
+            else null
 
-        val password = if (xtream) {
-            field(
+        val password =
+            if (xtream) field(
                 "Şifre",
                 original?.password.orEmpty(),
                 InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            )
-        } else null
+            ) else null
 
         val scroll = ScrollView(this).apply {
             addView(fields)
@@ -981,18 +1052,17 @@ class MainActivity : AppCompatActivity() {
             .create()
 
         dialog.setOnShowListener {
+
             val positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
 
             positive.setOnClickListener {
+
                 val addressText = address.text.toString().trim()
                 val parsed = addressText.toHttpUrlOrNull()
 
-                if (name.text.toString().isBlank() ||
-                    parsed == null ||
-                    (xtream && (
-                        username?.text.isNullOrBlank() ||
-                        password?.text.isNullOrBlank()
-                    ))
+                if (name.text.toString().isBlank() || parsed == null ||
+                    (xtream && (username?.text.isNullOrBlank() ||
+                        password?.text.isNullOrBlank()))
                 ) {
                     toast("Tüm alanları doldur. Adres http:// veya https:// ile başlamalı.")
                     return@setOnClickListener
@@ -1035,8 +1105,8 @@ class MainActivity : AppCompatActivity() {
 
                         if (original != null &&
                             (original.address != profile.address ||
-                                original.user != profile.user ||
-                                original.password != profile.password)
+                            original.user != profile.user ||
+                            original.password != profile.password)
                         ) {
                             vault.remove("favorites:${profile.id}")
                             vault.remove("recent:${profile.id}")
@@ -1047,10 +1117,12 @@ class MainActivity : AppCompatActivity() {
 
                     } catch (e: CancellationException) {
                         throw e
+
                     } catch (_: Exception) {
                         if (dialog.isShowing) {
                             toast("Bağlantı başarısız. Adres ve giriş bilgilerini kontrol et.")
                         }
+
                     } finally {
                         positive.isEnabled = true
                         positive.text = "Bağlan"
@@ -1074,6 +1146,7 @@ class MainActivity : AppCompatActivity() {
     private fun activate(profile: Source, preloaded: List<Media>? = null) {
         job?.cancel()
         generation++
+
         source = profile
 
         prefs.edit().putString("active", profile.id).apply()
@@ -1084,7 +1157,7 @@ class MainActivity : AppCompatActivity() {
             cache.putAll(
                 listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES).associateWith { k ->
                     preloaded.filter {
-                        it.kind == if (k == Kind.SERIES) Kind.EPISODE else k
+                        it.kind == (if (k == Kind.SERIES) Kind.EPISODE else k)
                     }
                 }
             )
@@ -1102,7 +1175,9 @@ class MainActivity : AppCompatActivity() {
             .setMessage(profile.name)
             .setNegativeButton("İptal", null)
             .setPositiveButton("Sil") { _, _ ->
+
                 val old = profiles.toList()
+
                 profiles.removeAll { it.id == profile.id }
 
                 try {
@@ -1125,6 +1200,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 go(Page.PROFILES)
+
             }.show()
     }
 
@@ -1137,6 +1213,7 @@ class MainActivity : AppCompatActivity() {
         fun read(name: String, target: MutableMap<String, Media>) {
             runCatching {
                 val array = JSONArray(vault.get("$name:${s.id}") ?: "[]")
+
                 for (i in 0 until array.length()) {
                     Media.from(array.getJSONObject(i)).let {
                         target[it.id] = it
@@ -1165,6 +1242,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleFavorite(media: Media) {
+
         if (savedFavorites.remove(media.id) == null) {
             savedFavorites[media.id] = media
             toast("Favorilere eklendi")
@@ -1178,9 +1256,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mediaOptions(media: Media) {
+
         val options = mutableListOf(
             if (media.kind == Kind.SERIES) "Bölümleri aç" else "Oynat",
-            if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle"
+            if (savedFavorites.containsKey(media.id)) "Favoriden çıkar"
+            else "Favorilere ekle"
         )
 
         if (media.kind == Kind.LIVE) options.add("Yayın rehberi")
@@ -1189,6 +1269,7 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle(media.title)
             .setItems(options.toTypedArray()) { _, index ->
+
                 when (options[index]) {
                     "Oynat", "Bölümleri aç" -> openMedia(media)
                     "Favoriden çıkar", "Favorilere ekle" -> toggleFavorite(media)
@@ -1199,14 +1280,18 @@ class MainActivity : AppCompatActivity() {
                         .setPositiveButton("Kapat", null)
                         .show()
                 }
+
             }.show()
     }
 
     private fun openMedia(media: Media) {
+
         if (media.kind == Kind.SERIES) {
+
             val profile = source ?: return
 
             job?.cancel()
+
             val token = ++generation
 
             page = Page.SERIES
@@ -1216,6 +1301,7 @@ class MainActivity : AppCompatActivity() {
             query = ""
             notice = ""
             busy = true
+
             render()
 
             job = lifecycleScope.launch {
@@ -1228,8 +1314,12 @@ class MainActivity : AppCompatActivity() {
 
                 } catch (e: CancellationException) {
                     throw e
+
                 } catch (_: Exception) {
-                    if (token == generation) notice = "Dizi bölümleri yüklenemedi."
+                    if (token == generation) {
+                        notice = "Dizi bölümleri yüklenemedi."
+                    }
+
                 } finally {
                     if (token == generation) {
                         busy = false
@@ -1239,10 +1329,13 @@ class MainActivity : AppCompatActivity() {
             }
 
         } else if (media.url.isNotBlank()) {
+
             if (media.kind != Kind.LIVE) {
+
                 val pos = prefs.getLong("position:${media.id}", 0)
 
                 if (pos > 30000) {
+
                     AlertDialog.Builder(this)
                         .setTitle(media.title)
                         .setItems(arrayOf(
@@ -1264,6 +1357,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showEpg(media: Media) {
+
         val profile = source ?: return
 
         if (!profile.xtream || media.streamId.isBlank()) {
@@ -1295,6 +1389,7 @@ class MainActivity : AppCompatActivity() {
 
             } catch (e: CancellationException) {
                 throw e
+
             } catch (_: Exception) {
                 if (dialog.isShowing) {
                     dialog.setMessage("Yayın rehberi yüklenemedi.")
@@ -1304,6 +1399,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun immersive(enabled: Boolean) {
+
         window.decorView.systemUiVisibility =
             if (enabled || isTv) {
                 View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -1318,16 +1414,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // Kanal gecisleri
-
     private fun allLiveChannels(media: Media): List<Media> =
         (cache[Kind.LIVE].orEmpty() + media)
-            .filter {
-                it.kind == Kind.LIVE && it.url.isNotBlank()
-            }
+            .filter { it.kind == Kind.LIVE && it.url.isNotBlank() }
             .distinctBy { it.id }
 
     private fun initialZapList(media: Media): List<Media> {
+
         val all = allLiveChannels(media)
 
         if (page == Page.LIVE && category == "Tümü") return all
@@ -1340,11 +1433,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun zap(step: Int) {
+
         val current = playing ?: return
 
         if (current.kind != Kind.LIVE) return
 
         if (zapChannels.size < 2) {
+
             val all = allLiveChannels(current)
 
             if (all.size < 2) {
@@ -1368,78 +1463,8 @@ class MainActivity : AppCompatActivity() {
         switchLive(zapChannels[next])
     }
 
-    private fun showChannelPicker(all: Boolean = false) {
-        val current = playing ?: return
-
-        if (current.kind != Kind.LIVE) return
-        if (channelPicker?.isShowing == true) return
-
-        val available = allLiveChannels(current)
-
-        val items = if (all || zapChannels.isEmpty()) {
-            available
-        } else {
-            zapChannels
-        }
-
-        if (items.isEmpty()) {
-            toast("Kanal listesi boş.")
-            return
-        }
-
-        val selected = items.indexOfFirst {
-            it.id == current.id
-        }
-
-        val labels: Array<CharSequence> = Array(items.size) { index ->
-            "${index + 1}. ${items[index].title}"
-        }
-
-        val onChannelSelected =
-            android.content.DialogInterface.OnClickListener { selectedDialog, index ->
-                selectedDialog.dismiss()
-                zapChannels = items
-                switchLive(items[index])
-            }
-
-        val builder = AlertDialog.Builder(this@MainActivity)
-
-        builder.setTitle(
-            if (all || items.size == available.size) "Tüm kanallar"
-            else current.category
-        )
-
-        builder.setSingleChoiceItems(
-            labels,
-            selected,
-            onChannelSelected
-        )
-
-        builder.setNegativeButton("Kapat", null)
-
-        if (items.size < available.size) {
-            builder.setNeutralButton("Tüm kanallar") { dialog, _ ->
-                dialog.dismiss()
-                channelPicker = null
-                handler.post { showChannelPicker(true) }
-            }
-        }
-
-        val dialog = builder.create()
-        channelPicker = dialog
-
-        dialog.setOnDismissListener {
-            if (channelPicker === dialog) channelPicker = null
-        }
-
-        dialog.show()
-
-        if (selected >= 0) dialog.listView?.setSelection(selected)
-
-        if (isTv) dialog.listView?.requestFocus()
-    }
-
     private fun rememberMedia(media: Media) {
+
         val existing = recent.values.filter {
             it.id != media.id
         }.take(29)
@@ -1456,17 +1481,20 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePlaybackLabels(media: Media) {
         playerTitle?.text = media.title
-        playerFavorite?.text =
-            if (savedFavorites.containsKey(media.id)) "★" else "☆"
+        playerCategory?.text = media.category
+        playerFavorite?.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
         playerStatus?.text = "Bağlanıyor…"
+        playerStatus?.background = shape(0xD82B354B.toInt(), 7)
     }
 
     private fun prepareMedia(exo: ExoPlayer, media: Media, position: Long) {
+
         retryTask?.let(handler::removeCallbacks)
         retryTask = null
         retryCount = 0
 
         playing = media
+
         updatePlaybackLabels(media)
         rememberMedia(media)
 
@@ -1479,8 +1507,7 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     setMimeType(MimeTypes.APPLICATION_M3U8)
                 }
-            }
-            .build()
+            }.build()
 
         exo.setMediaItem(item)
 
@@ -1493,6 +1520,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchLive(media: Media) {
+
         if (media.kind != Kind.LIVE || media.url.isBlank()) return
 
         val exo = player ?: return
@@ -1507,25 +1535,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startPlayer(media: Media, position: Long) {
-        releasePlayer()
-        cinema = false
 
-        zapChannels = if (media.kind == Kind.LIVE) {
-            initialZapList(media)
-        } else {
-            emptyList()
-        }
+        releasePlayer()
+
+        controlsHidden = false
+        pictureMode = 0
+
+        zapChannels =
+            if (media.kind == Kind.LIVE) initialZapList(media)
+            else emptyList()
 
         playing = media
 
         val exo = ExoPlayer.Builder(this).build()
+
         player = exo
+
+        if (!isTv) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
 
         showPlayerUi(media)
 
         exo.addListener(object : Player.Listener {
 
             override fun onPlaybackStateChanged(state: Int) {
+
                 val current = playing ?: return
 
                 if (player !== exo ||
@@ -1539,16 +1574,37 @@ class MainActivity : AppCompatActivity() {
                     Player.STATE_ENDED -> "Yayın sona erdi"
                     else -> "Hazır"
                 }
+
+                playerStatus?.background = shape(
+                    if (state == Player.STATE_READY && current.kind == Kind.LIVE)
+                        0xFFC43251.toInt()
+                    else 0xD82B354B.toInt(),
+                    7
+                )
+
+                refreshPlayerInfo()
+
+                if (state == Player.STATE_ENDED) showControls()
+                else scheduleHide()
+            }
+
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                refreshPlayerInfo()
+                scheduleHide()
             }
 
             override fun onPlayerError(error: PlaybackException) {
+
                 val current = playing ?: return
 
                 if (player !== exo ||
                     exo.currentMediaItem?.mediaId != current.id
                 ) return
 
+                showControls(false)
+
                 if (retryCount < 3 && error.errorCode in 2000..2999) {
+
                     retryCount++
 
                     playerStatus?.text =
@@ -1578,6 +1634,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                 } else {
+
                     playerStatus?.text =
                         "Yayın açılamadı (${error.errorCode}). Yenile ile tekrar dene."
                 }
@@ -1587,47 +1644,308 @@ class MainActivity : AppCompatActivity() {
         prepareMedia(exo, media, position)
     }
 
-    // Android TV kumanda destegi
+    // MODERN PLAYER
+
+    private fun playerGradient(top: Boolean): GradientDrawable =
+        GradientDrawable(
+            if (top) GradientDrawable.Orientation.TOP_BOTTOM
+            else GradientDrawable.Orientation.BOTTOM_TOP,
+            intArrayOf(
+                0xF0121727.toInt(),
+                0xC0121727.toInt(),
+                Color.TRANSPARENT
+            )
+        )
+
+    private fun playerButton(
+        label: String,
+        description: String,
+        primary: Boolean = false,
+        action: () -> Unit
+    ): TextView {
+
+        val v = txt(label, if (isTv) 17 else 14, WHITE, true)
+
+        v.gravity = Gravity.CENTER
+        v.minHeight = dp(if (isTv) 52 else 44)
+        v.minWidth = dp(44)
+        v.setPadding(dp(10), dp(6), dp(10), dp(6))
+
+        v.background = selector(
+            if (primary) PURPLE else 0xBE222B40.toInt(),
+            14
+        )
+
+        v.contentDescription = description
+        v.isFocusable = true
+        v.isClickable = true
+
+        v.setOnClickListener {
+            showControls(false)
+            action()
+        }
+
+        v.setOnFocusChangeListener { _, focused ->
+            if (focused && !controlsHidden && channelPanel == null) {
+                scheduleHide()
+            }
+        }
+
+        return v
+    }
+
+    private fun scheduleHide() {
+
+        if (controlsHidden) return
+
+        handler.removeCallbacks(hideControlsTask)
+
+        val p = player ?: return
+
+        if (channelPanel == null &&
+            p.playerError == null &&
+            p.playbackState != Player.STATE_ENDED &&
+            p.playWhenReady
+        ) {
+            handler.postDelayed(hideControlsTask, 4500L)
+        }
+    }
+
+    private fun showControls(focus: Boolean = true) {
+
+        if (playing == null || channelPanel != null) return
+
+        controlsHidden = false
+
+        if (isTv) tapSurface?.isFocusable = false
+
+        overlayTop?.visibility = View.VISIBLE
+        overlayBottom?.visibility = View.VISIBLE
+
+        refreshPlayerInfo()
+
+        if (isTv && focus) primaryControl?.requestFocus()
+
+        scheduleHide()
+    }
+
+    private fun hideControls() {
+
+        handler.removeCallbacks(hideControlsTask)
+
+        if (channelPanel != null) return
+
+        controlsHidden = true
+
+        tapSurface?.isFocusable = true
+
+        overlayTop?.visibility = View.GONE
+        overlayBottom?.visibility = View.GONE
+
+        if (isTv) tapSurface?.requestFocus()
+    }
+
+    private fun showZapInfo() {
+
+        if (!controlsHidden) {
+            showControls(false)
+            return
+        }
+
+        overlayTop?.visibility = View.VISIBLE
+        overlayBottom?.visibility = View.GONE
+
+        handler.removeCallbacks(hideControlsTask)
+        handler.postDelayed(hideControlsTask, 3000L)
+    }
+
+    private fun playbackTime(ms: Long): String {
+
+        val seconds = ms.coerceAtLeast(0L) / 1000L
+        val hours = seconds / 3600
+        val minutes = (seconds / 60) % 60
+        val remainder = seconds % 60
+
+        return if (hours > 0) {
+            "%d:%02d:%02d".format(hours, minutes, remainder)
+        } else {
+            "%02d:%02d".format(minutes, remainder)
+        }
+    }
+
+    private fun refreshPlayerInfo() {
+
+        val p = player ?: return
+        val media = playing ?: return
+
+        playerCategory?.text = media.category
+
+        val height = p.videoSize.height
+
+        playerQuality?.text = if (height > 0) "${height}p" else "—"
+
+        playerPlayPause?.text = if (p.playWhenReady) "Ⅱ" else "▶"
+
+        playerPlayPause?.contentDescription =
+            if (p.playWhenReady) "Duraklat" else "Oynat"
+
+        val duration = p.duration
+
+        val seekable = p.isCurrentMediaItemSeekable && duration > 0L
+
+        playerSeek?.isEnabled = seekable
+
+        if (!seekDragging && seekable) {
+
+            playerSeek?.progress = (
+                (p.currentPosition.coerceIn(0L, duration).toDouble() /
+                    duration.toDouble()) * 1000.0
+            ).toInt()
+        }
+
+        playerTime?.text = if (duration > 0L) {
+            "${playbackTime(p.currentPosition)}  /  ${playbackTime(duration)}"
+        } else {
+            playbackTime(p.currentPosition)
+        }
+    }
+
+    private fun togglePlayback() {
+
+        val p = player ?: return
+
+        if (p.playWhenReady) {
+            p.pause()
+        } else {
+
+            if (p.playbackState == Player.STATE_ENDED) {
+                p.seekToDefaultPosition()
+            }
+
+            if (p.playerError != null) p.prepare()
+
+            p.play()
+        }
+
+        refreshPlayerInfo()
+        scheduleHide()
+    }
+
+    private fun reloadPlayback() {
+
+        retryCount = 0
+
+        retryTask?.let(handler::removeCallbacks)
+        retryTask = null
+
+        player?.let { p ->
+
+            if (playing?.kind == Kind.LIVE) {
+                p.seekToDefaultPosition()
+            }
+
+            p.prepare()
+            p.play()
+        }
+    }
+
+    private fun changePictureMode() {
+
+        pictureMode = (pictureMode + 1) % 3
+
+        applyPictureMode()
+
+        toast(when (pictureMode) {
+            1 -> "Ekranı doldur • kırpabilir"
+            2 -> "Uzat • oranı değiştirebilir"
+            else -> "Orijinal görüntü oranı"
+        })
+    }
+
+    private fun applyPictureMode() {
+
+        playerVideo?.resizeMode = when (pictureMode) {
+            1 -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+            2 -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
+            else -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
+        }
+    }
+
+    // TV kumanda ve kanal değiştirme desteği
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
 
-        if (playing?.kind == Kind.LIVE &&
-            player != null &&
-            channelPicker?.isShowing != true
-        ) {
-            val delta = when (event.keyCode) {
-                KeyEvent.KEYCODE_CHANNEL_UP -> 1
-                KeyEvent.KEYCODE_CHANNEL_DOWN -> -1
+        if (playing != null && player != null && channelPanel == null) {
 
-                KeyEvent.KEYCODE_DPAD_UP ->
-                    if (isTv && cinema) 1 else 0
+            val key = event.keyCode
 
-                KeyEvent.KEYCODE_DPAD_DOWN ->
-                    if (isTv && cinema) -1 else 0
+            val firstDown =
+                event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
 
-                else -> 0
+            if (event.action == KeyEvent.ACTION_UP && consumedRevealKey == key) {
+                consumedRevealKey = -1
+                return true
             }
 
-            if (delta != 0) {
-                if (event.action == KeyEvent.ACTION_DOWN &&
-                    event.repeatCount == 0
-                ) {
-                    zap(delta)
+            if (playing?.kind == Kind.LIVE) {
+
+                val delta = when (key) {
+                    KeyEvent.KEYCODE_CHANNEL_UP -> 1
+                    KeyEvent.KEYCODE_CHANNEL_DOWN -> -1
+
+                    KeyEvent.KEYCODE_DPAD_UP ->
+                        if (isTv && controlsHidden) 1 else 0
+
+                    KeyEvent.KEYCODE_DPAD_DOWN ->
+                        if (isTv && controlsHidden) -1 else 0
+
+                    else -> 0
+                }
+
+                if (delta != 0) {
+
+                    if (firstDown) {
+
+                        consumedRevealKey = key
+
+                        zap(delta)
+                        showZapInfo()
+                    }
+
+                    return true
+                }
+
+                if (isTv && key == KeyEvent.KEYCODE_MENU) {
+                    if (firstDown) showChannelPicker()
+                    return true
+                }
+            }
+
+            if (key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                if (firstDown) togglePlayback()
+                return true
+            }
+
+            if (isTv && controlsHidden && key in listOf(
+                    KeyEvent.KEYCODE_DPAD_CENTER,
+                    KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_DPAD_LEFT,
+                    KeyEvent.KEYCODE_DPAD_RIGHT,
+                    KeyEvent.KEYCODE_DPAD_UP,
+                    KeyEvent.KEYCODE_DPAD_DOWN
+                )
+            ) {
+
+                if (firstDown) {
+
+                    consumedRevealKey = key
+                    showControls()
                 }
 
                 return true
             }
 
-            if (isTv && event.keyCode == KeyEvent.KEYCODE_MENU) {
-
-                if (event.action == KeyEvent.ACTION_DOWN &&
-                    event.repeatCount == 0
-                ) {
-                    showChannelPicker()
-                }
-
-                return true
-            }
+            if (event.action == KeyEvent.ACTION_DOWN) scheduleHide()
         }
 
         return super.dispatchKeyEvent(event)
@@ -1635,220 +1953,686 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPlayerUi(media: Media) {
 
-        val container = col().apply {
-            setBackgroundColor(Color.BLACK)
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+        playerLayoutOrientation = resources.configuration.orientation
+
+        handler.removeCallbacks(hideControlsTask)
+        handler.removeCallbacks(progressTask)
+
+        channelPanel = null
+        seekDragging = false
+        playerSeek = null
+        playerTime = null
+        playerPlayPause = null
+
+        val container = FrameLayout(this)
+
+        container.setBackgroundColor(Color.BLACK)
+
+        playerFrame = container
+
+        // Video ekranın tamamını kullanır.
+
+        val video = PlayerView(this)
+
+        video.player = player
+        video.useController = false
+
+        video.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+        video.setBackgroundColor(Color.BLACK)
+
+        video.isFocusable = false
+
+        playerVideo = video
+
+        container.addView(video, FrameLayout.LayoutParams(-1, -1))
+
+        applyPictureMode()
+
+        val surface = View(this)
+
+        surface.isFocusable = true
+        surface.isClickable = true
+
+        surface.contentDescription = "Oynatıcı kontrollerini göster veya gizle"
+
+        surface.setOnClickListener {
+            if (controlsHidden) showControls()
+            else hideControls()
         }
 
-        val bar = row()
+        tapSurface = surface
 
-        bar.addView(button("‹ Geri") {
+        container.addView(surface, FrameLayout.LayoutParams(-1, -1))
+
+        val margin = if (isTv) 28 else 14
+
+        val top = col()
+
+        top.background = playerGradient(true)
+
+        top.setPadding(
+            dp(margin),
+            dp(if (isTv) 20 else 12),
+            dp(margin),
+            dp(34)
+        )
+
+        val header = row()
+
+        header.addView(playerButton("‹", "Oynatıcıdan çık") {
             closePlayer()
         })
 
-        val title = txt(media.title, 17, WHITE, true).apply {
-            maxLines = 1
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(dp(12), 0, dp(8), 0)
-        }
+        val textBlock = col()
 
-        bar.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+        textBlock.setPadding(dp(12), 0, dp(8), 0)
 
-        playerTitle = title
+        playerCategory = txt(media.category, 12, LAVENDER, true)
 
-        val favorite = button(
-            if (savedFavorites.containsKey(media.id)) "★" else "☆"
+        playerCategory?.maxLines = 1
+
+        add(textBlock, playerCategory!!, bottom = 3)
+
+        playerTitle = txt(media.title, if (isTv) 23 else 19, WHITE, true)
+
+        playerTitle?.maxLines = 2
+        playerTitle?.ellipsize = android.text.TextUtils.TruncateAt.END
+
+        add(textBlock, playerTitle!!)
+
+        header.addView(textBlock, LinearLayout.LayoutParams(0, -2, 1f))
+
+        val favorite = playerButton(
+            if (savedFavorites.containsKey(media.id)) "★" else "☆",
+            "Favorilere ekle veya çıkar"
         ) {
 
-            playing?.let { current ->
-                toggleFavorite(current)
+            playing?.let {
+                toggleFavorite(it)
 
                 playerFavorite?.text =
-                    if (savedFavorites.containsKey(current.id)) "★" else "☆"
+                    if (savedFavorites.containsKey(it.id)) "★" else "☆"
             }
         }
 
         playerFavorite = favorite
 
-        favorite.contentDescription = "Favori durumunu değiştir"
+        header.addView(favorite)
 
-        bar.addView(favorite)
+        add(top, header, bottom = 9)
 
-        bar.addView(
-            button("⛶") {
-                setCinema(true)
-            }.apply {
-                contentDescription = "Tam ekran"
-            },
-            LinearLayout.LayoutParams(dp(46), -2).apply {
-                marginStart = dp(6)
+        val metadata = row()
+
+        playerStatus = txt("Bağlanıyor…", 11, WHITE, true)
+
+        playerStatus?.setPadding(dp(9), dp(5), dp(9), dp(5))
+        playerStatus?.background = shape(0xD82B354B.toInt(), 7)
+
+        metadata.addView(playerStatus!!)
+
+        playerQuality = txt("—", 11, LAVENDER, true)
+
+        playerQuality?.setPadding(dp(10), dp(5), dp(10), dp(5))
+        playerQuality?.background = shape(0xC5222B40.toInt(), 7)
+
+        metadata.addView(
+            playerQuality!!,
+            LinearLayout.LayoutParams(-2, -2).apply {
+                marginStart = dp(7)
             }
         )
 
-        add(container, bar, bottom = 6)
+        add(top, metadata)
 
-        val video = PlayerView(this).apply {
-            player = this@MainActivity.player
-            useController = true
-            controllerShowTimeoutMs = 4000
-            setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-            setBackgroundColor(Color.BLACK)
-            isFocusable = true
-        }
-
-        playerVideo = video
+        overlayTop = top
 
         container.addView(
-            video,
-            LinearLayout.LayoutParams(-1, 0, 1f)
+            top,
+            FrameLayout.LayoutParams(-1, -2, Gravity.TOP)
         )
 
-        playerStatus = txt("Bağlanıyor…", 13, GREEN, true)
+        val bottom = col()
 
-        add(container, playerStatus!!, bottom = 6)
+        bottom.background = playerGradient(false)
 
-        val channels = row()
+        bottom.setPadding(
+            dp(margin),
+            dp(34),
+            dp(margin),
+            dp(if (isTv) 22 else 12)
+        )
 
         if (media.kind == Kind.LIVE) {
 
-            weighted(channels, button("‹ Önceki") {
+            val main = row()
+
+            weighted(main, playerButton("‹", "Önceki kanal") {
                 zap(-1)
-            }.apply {
-                contentDescription = "Önceki kanal"
             })
 
-            weighted(channels, button("▦ Kanallar", true) {
+            val channels = playerButton(
+                "▦  Kanallar",
+                "Kanal listesini aç",
+                true
+            ) {
                 showChannelPicker()
-            })
+            }
 
-            weighted(channels, button("Sonraki ›") {
+            primaryControl = channels
+
+            main.addView(
+                channels,
+                LinearLayout.LayoutParams(0, -2, 2f).apply {
+                    marginEnd = dp(6)
+                }
+            )
+
+            weighted(main, playerButton("›", "Sonraki kanal") {
                 zap(1)
-            }.apply {
-                contentDescription = "Sonraki kanal"
             }, 0)
 
-            add(container, channels, bottom = 6)
+            add(bottom, main, bottom = 8)
+
+        } else {
+
+            val time = txt("00:00", 12, MUTED)
+
+            time.gravity = Gravity.END
+
+            playerTime = time
+
+            add(bottom, time)
+
+            val seek = SeekBar(this)
+
+            seek.max = 1000
+
+            seek.progressTintList =
+                android.content.res.ColorStateList.valueOf(LAVENDER)
+
+            seek.thumbTintList =
+                android.content.res.ColorStateList.valueOf(WHITE)
+
+            seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+
+                override fun onStartTrackingTouch(bar: SeekBar) {
+                    seekDragging = true
+                    handler.removeCallbacks(hideControlsTask)
+                }
+
+                override fun onProgressChanged(
+                    bar: SeekBar,
+                    progress: Int,
+                    fromUser: Boolean
+                ) {
+
+                    if (!fromUser) return
+
+                    val p = player ?: return
+
+                    if (p.duration > 0 && p.isCurrentMediaItemSeekable) {
+
+                        val target =
+                            (p.duration.toDouble() * progress / 1000.0).toLong()
+
+                        playerTime?.text =
+                            "${playbackTime(target)} / ${playbackTime(p.duration)}"
+
+                        if (!seekDragging) p.seekTo(target)
+                    }
+                }
+
+                override fun onStopTrackingTouch(bar: SeekBar) {
+
+                    val p = player
+
+                    if (p != null &&
+                        p.duration > 0 &&
+                        p.isCurrentMediaItemSeekable
+                    ) {
+                        p.seekTo(
+                            (p.duration.toDouble() * bar.progress / 1000.0).toLong()
+                        )
+                    }
+
+                    seekDragging = false
+
+                    scheduleHide()
+                }
+            })
+
+            playerSeek = seek
+
+            add(bottom, seek, bottom = 5)
+
+            val transport = row()
+
+            weighted(
+                transport,
+                playerButton("−10 sn", "10 saniye geri") {
+                    player?.let {
+
+                        if (it.isCurrentMediaItemSeekable) {
+
+                            it.seekTo(
+                                (it.currentPosition - 10000L).coerceAtLeast(0L)
+                            )
+                        }
+                    }
+                }
+            )
+
+            val playPause = playerButton("Ⅱ", "Oynat veya duraklat", true) {
+                togglePlayback()
+            }
+
+            playerPlayPause = playPause
+            primaryControl = playPause
+
+            weighted(transport, playPause)
+
+            weighted(
+                transport,
+                playerButton("+10 sn", "10 saniye ileri") {
+
+                    player?.let {
+
+                        if (it.isCurrentMediaItemSeekable && it.duration > 0L) {
+
+                            it.seekTo(
+                                (it.currentPosition + 10000L).coerceAtMost(it.duration)
+                            )
+                        }
+                    }
+
+                }, 0
+            )
+
+            add(bottom, transport, bottom = 8)
         }
 
-        val buttons = row()
+        val actions = row()
 
-        weighted(buttons, button("Ses") {
+        weighted(actions, playerButton("Ses", "Ses seçimi") {
             trackDialog(C.TRACK_TYPE_AUDIO)
         })
 
-        weighted(buttons, button("Altyazı") {
+        weighted(actions, playerButton("Altyazı", "Altyazı seçimi") {
             trackDialog(C.TRACK_TYPE_TEXT)
         })
 
-        weighted(buttons, button("Yenile") {
-            retryCount = 0
-
-            retryTask?.let(handler::removeCallbacks)
-
-            player?.let { p ->
-                if (playing?.kind == Kind.LIVE) {
-                    p.seekToDefaultPosition()
-                }
-
-                p.prepare()
-                p.play()
-            }
+        weighted(actions, playerButton("↻", "Yayını yenile") {
+            reloadPlayback()
         })
 
         if (media.kind == Kind.LIVE) {
-            weighted(buttons, button("EPG") {
+
+            weighted(actions, playerButton("EPG", "Yayın rehberi") {
                 playing?.let { showEpg(it) }
-            }, 0)
-
-        } else if (!isTv) {
-            weighted(buttons, button("Döndür") {
-
-                requestedOrientation =
-                    if (resources.configuration.orientation ==
-                        Configuration.ORIENTATION_LANDSCAPE
-                    ) {
-                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    }
-
-            }, 0)
-        }
-
-        add(container, buttons)
-
-        val fullControls = row()
-
-        if (media.kind == Kind.LIVE) {
-
-            weighted(fullControls, button("‹") {
-                zap(-1)
-            }.apply {
-                contentDescription = "Önceki kanal"
-            })
-
-            weighted(fullControls, button("Kanallar") {
-                showChannelPicker()
-            })
-
-            weighted(fullControls, button("›") {
-                zap(1)
-            }.apply {
-                contentDescription = "Sonraki kanal"
             })
         }
 
-        weighted(fullControls, button("⛶ Çık") {
-            setCinema(false)
-        }.apply {
-            contentDescription = "Tam ekrandan çık"
+        weighted(actions, playerButton("⛶", "Görüntü oranını değiştir") {
+            changePictureMode()
         }, 0)
 
-        fullControls.visibility = View.GONE
+        add(bottom, actions)
 
-        if (!isTv) add(container, fullControls)
+        overlayBottom = bottom
 
-        cinemaControls = listOf(
-            bar,
-            playerStatus!!,
-            buttons,
-            channels,
-            fullControls
+        container.addView(
+            bottom,
+            FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM)
         )
 
         setContentView(container)
 
         immersive(true)
 
-        if (isTv) video.requestFocus()
+        updatePlaybackLabels(media)
+
+        val p = player
+
+        if (p != null && p.playbackState == Player.STATE_READY) {
+
+            playerStatus?.text =
+                if (media.kind == Kind.LIVE) "CANLI" else "Oynatılıyor"
+
+            if (media.kind == Kind.LIVE) {
+                playerStatus?.background = shape(0xFFC43251.toInt(), 7)
+            }
+        }
+
+        showControls()
+
+        handler.post(progressTask)
     }
 
-    private fun setCinema(enabled: Boolean) {
-        cinema = enabled
+    // MODERN KANAL PANELİ
 
-        cinemaControls.forEachIndexed { index, view ->
+    private fun showChannelPicker(all: Boolean = false) {
 
-            view.visibility = if (index == cinemaControls.lastIndex) {
+        val current = playing ?: return
 
-                if (enabled && !isTv) View.VISIBLE
-                else View.GONE
+        if (current.kind != Kind.LIVE || channelPanel != null) return
 
-            } else {
-                if (enabled) View.GONE else View.VISIBLE
+        val frame = playerFrame ?: return
+
+        val available = allLiveChannels(current)
+
+        if (available.isEmpty()) {
+            toast("Kanal listesi boş.")
+            return
+        }
+
+        var showAll =
+            all || zapChannels.isEmpty() || zapChannels.size == available.size
+
+        var baseItems = if (showAll) available else zapChannels
+        var visibleItems = baseItems
+
+        hideControls()
+
+        val layer = FrameLayout(this)
+
+        layer.isClickable = true
+        layer.setBackgroundColor(0x53000000)
+
+        layer.setOnClickListener {
+            closeChannelPanel()
+        }
+
+        val portrait =
+            resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT && !isTv
+
+        val panel = col()
+
+        panel.isClickable = true
+        panel.background = shape(0xF512192B.toInt(), 20)
+
+        panel.setPadding(dp(16), dp(14), dp(16), dp(12))
+
+        val screenWidth = resources.displayMetrics.widthPixels
+
+        val panelWidth =
+            if (portrait) -1
+            else minOf(
+                dp(if (isTv) 450 else 370),
+                (screenWidth * 0.48f).toInt().coerceAtLeast(dp(220))
+            )
+
+        val params = FrameLayout.LayoutParams(
+            panelWidth,
+            -1,
+            Gravity.END or Gravity.TOP
+        )
+
+        params.setMargins(
+            dp(if (portrait) 8 else 0),
+            dp(8),
+            dp(8),
+            dp(8)
+        )
+
+        layer.addView(panel, params)
+
+        val head = row()
+        val headText = col()
+
+        add(headText, txt("Kanallar", if (isTv) 25 else 22, WHITE, true))
+
+        val count = txt("", 12, MUTED)
+
+        add(headText, count)
+
+        head.addView(headText, LinearLayout.LayoutParams(0, -2, 1f))
+
+        head.addView(playerButton("×", "Kanal panelini kapat") {
+            closeChannelPanel()
+        })
+
+        add(panel, head, bottom = 12)
+
+        val filter = row()
+
+        val categoryTab = button("Bu kategori", !showAll) {}
+        val allTab = button("Tümü", showAll) {}
+
+        weighted(filter, categoryTab)
+        weighted(filter, allTab, 0)
+
+        add(panel, filter, bottom = 9)
+
+        val search = EditText(this)
+
+        search.hint = "Kanal ara"
+
+        search.setSingleLine(true)
+        search.setTextColor(WHITE)
+        search.setHintTextColor(MUTED)
+
+        search.textSize = 14f
+
+        search.background = selector(PANEL2)
+
+        search.setPadding(dp(12), dp(8), dp(12), dp(8))
+
+        search.minHeight = dp(44)
+
+        add(panel, search, bottom = 9)
+
+        val list = ListView(this)
+
+        list.divider = null
+        list.dividerHeight = dp(5)
+        list.isFocusable = true
+
+        list.setSelector(shape(0x354F4C9A, 12, LAVENDER))
+        list.setDrawSelectorOnTop(true)
+
+        val itemsAdapter = object : BaseAdapter() {
+
+            override fun getCount(): Int = visibleItems.size
+
+            override fun getItem(position: Int): Media =
+                visibleItems[position]
+
+            override fun getItemId(position: Int): Long =
+                position.toLong()
+
+            override fun getView(
+                position: Int,
+                convertView: View?,
+                parent: ViewGroup
+            ): View {
+
+                val item = getItem(position)
+
+                val active = item.id == playing?.id
+
+                val itemView =
+                    (convertView as? LinearLayout) ?: row().apply {
+
+                        setPadding(dp(9), dp(6), dp(9), dp(6))
+
+                        minimumHeight = dp(if (isTv) 66 else 60)
+
+                        val logo = ImageView(this@MainActivity)
+
+                        logo.scaleType = ImageView.ScaleType.FIT_CENTER
+                        logo.background = shape(PANEL2, 9)
+
+                        addView(
+                            logo,
+                            LinearLayout.LayoutParams(
+                                dp(58),
+                                dp(40)
+                            ).apply {
+                                marginEnd = dp(10)
+                            }
+                        )
+
+                        val details = col()
+
+                        add(details, txt("", 14, WHITE, true).apply {
+                            maxLines = 2
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        })
+
+                        add(details, txt("", 11, MUTED).apply {
+                            maxLines = 1
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        })
+
+                        addView(details, LinearLayout.LayoutParams(0, -2, 1f))
+
+                        addView(
+                            txt("", 11, GREEN, true),
+                            LinearLayout.LayoutParams(-2, -2)
+                        )
+                    }
+
+                itemView.background =
+                    if (active) shape(0xFF403B73.toInt(), 12, LAVENDER)
+                    else shape(PANEL, 12)
+
+                val logo = itemView.getChildAt(0) as ImageView
+                val details = itemView.getChildAt(1) as LinearLayout
+
+                (details.getChildAt(0) as TextView).text = item.title
+
+                (details.getChildAt(1) as TextView).text = item.category
+
+                (itemView.getChildAt(2) as TextView).text =
+                    if (active) "●" else ""
+
+                loadImage(logo, item.image)
+
+                return itemView
             }
         }
 
-        if (!isTv) {
-            requestedOrientation = if (enabled) {
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        list.adapter = itemsAdapter
+
+        panel.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        fun refreshList(scrollToPlaying: Boolean = false) {
+
+            val term = search.text.toString().trim()
+
+            baseItems = if (showAll) {
+                available
             } else {
-                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                available.filter {
+                    it.category == current.category
+                }.ifEmpty { available }
+            }
+
+            visibleItems = baseItems.filter {
+                term.isBlank() ||
+                    it.title.contains(term, true) ||
+                    it.category.contains(term, true)
+            }
+
+            count.text = "${visibleItems.size} kanal"
+
+            categoryTab.background =
+                selector(if (showAll) PANEL else PURPLE)
+
+            allTab.background =
+                selector(if (showAll) PURPLE else PANEL)
+
+            itemsAdapter.notifyDataSetChanged()
+
+            if (scrollToPlaying) {
+
+                val selected = visibleItems.indexOfFirst {
+                    it.id == current.id
+                }
+
+                if (selected >= 0) {
+                    list.setSelection(selected)
+                }
             }
         }
+
+        categoryTab.setOnClickListener {
+            showAll = false
+            refreshList(true)
+        }
+
+        allTab.setOnClickListener {
+            showAll = true
+            refreshList(true)
+        }
+
+        search.addTextChangedListener(object : TextWatcher {
+
+            override fun beforeTextChanged(
+                s: CharSequence?,
+                start: Int,
+                count: Int,
+                after: Int
+            ) {}
+
+            override fun onTextChanged(
+                s: CharSequence?,
+                start: Int,
+                before: Int,
+                count: Int
+            ) {
+                refreshList()
+            }
+
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        list.setOnItemClickListener { _, _, position, _ ->
+
+            val selected =
+                visibleItems.getOrNull(position) ?: return@setOnItemClickListener
+
+            zapChannels = baseItems
+
+            closeChannelPanel()
+
+            switchLive(selected)
+
+            showControls()
+        }
+
+        channelPanel = layer
+
+        tapSurface?.isFocusable = false
+        tapSurface?.isClickable = false
+
+        frame.addView(layer, FrameLayout.LayoutParams(-1, -1))
+
+        refreshList(true)
+
+        if (isTv) list.requestFocus()
+    }
+
+    private fun closeChannelPanel(reveal: Boolean = true) {
+
+        val panel = channelPanel ?: return
+
+        val input =
+            getSystemService(Context.INPUT_METHOD_SERVICE)
+                as android.view.inputmethod.InputMethodManager
+
+        input.hideSoftInputFromWindow(panel.windowToken, 0)
+
+        playerFrame?.removeView(panel)
+
+        channelPanel = null
+
+        tapSurface?.isFocusable = true
+        tapSurface?.isClickable = true
 
         immersive(true)
 
-        if (isTv && enabled) playerVideo?.requestFocus()
+        if (reveal) showControls()
     }
 
     private fun trackDialog(type: Int) {
@@ -1872,9 +2656,8 @@ class MainActivity : AppCompatActivity() {
 
                         val format = group.getTrackFormat(i)
 
-                        val label = format.label
-                            ?: format.language
-                            ?: "Parça ${labels.size}"
+                        val label =
+                            format.label ?: format.language ?: "Parça ${labels.size}"
 
                         labels.add(
                             (if (group.isTrackSelected(i)) "✓ " else "") + label
@@ -1893,14 +2676,14 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle(
-                if (type == C.TRACK_TYPE_AUDIO) "Ses seçimi"
-                else "Altyazı seçimi"
+                if (type == C.TRACK_TYPE_AUDIO) "Ses seçimi" else "Altyazı seçimi"
             )
             .setItems(labels.toTypedArray()) { _, index ->
 
-                val builder = exo.trackSelectionParameters
-                    .buildUpon()
-                    .clearOverridesOfType(type)
+                val builder =
+                    exo.trackSelectionParameters
+                        .buildUpon()
+                        .clearOverridesOfType(type)
 
                 if (index == 0) {
 
@@ -1929,6 +2712,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun savePosition() {
+
         val media = playing ?: return
         val p = player ?: return
 
@@ -1936,14 +2720,10 @@ class MainActivity : AppCompatActivity() {
 
             val duration = p.duration
 
-            val value = if (
-                duration > 0 &&
-                duration - p.currentPosition < 30000
-            ) {
-                0
-            } else {
-                p.currentPosition
-            }
+            val value =
+                if (duration > 0 && duration - p.currentPosition < 30000)
+                    0
+                else p.currentPosition
 
             prefs.edit()
                 .putLong("position:${media.id}", value)
@@ -1952,19 +2732,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+
         savePosition()
 
         retryTask?.let(handler::removeCallbacks)
         retryTask = null
 
-        channelPicker?.dismiss()
-        channelPicker = null
+        handler.removeCallbacks(hideControlsTask)
+        handler.removeCallbacks(progressTask)
+
+        closeChannelPanel(false)
+
+        playerFrame = null
+        tapSurface = null
+        overlayTop = null
+        overlayBottom = null
+        primaryControl = null
+
+        playerCategory = null
+        playerQuality = null
+        playerPlayPause = null
+        playerSeek = null
+        playerTime = null
+
+        seekDragging = false
+        consumedRevealKey = -1
 
         playerVideo?.player = null
 
         player?.release()
-        player = null
 
+        player = null
         playerStatus = null
         playerVideo = null
         playerTitle = null
@@ -1974,15 +2772,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closePlayer() {
+
         releasePlayer()
 
         playing = null
-        cinema = false
-        cinemaControls = emptyList()
+        controlsHidden = false
 
         if (!isTv) {
-            requestedOrientation =
-                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
 
         immersive(false)
@@ -1990,25 +2787,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
+
         super.onConfigurationChanged(newConfig)
 
-        if (::vault.isInitialized && playing == null) {
-            render()
+        if (::vault.isInitialized) {
+
+            if (playing == null) {
+                render()
+
+            } else if (newConfig.orientation != playerLayoutOrientation) {
+
+                playing?.let {
+
+                    closeChannelPanel(false)
+
+                    playerVideo?.player = null
+
+                    showPlayerUi(it)
+                }
+            }
         }
     }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
+
         when {
-            playing != null && cinema -> setCinema(false)
+            channelPanel != null -> closeChannelPanel()
+
+            playing != null && controlsHidden -> showControls()
+
             playing != null -> closePlayer()
+
             series != null -> go(Page.SERIES)
+
             page != Page.HOME -> go(Page.HOME)
+
             else -> super.onBackPressed()
         }
     }
 
     override fun onStop() {
+
         savePosition()
 
         wasPlayingBeforeStop = player?.playWhenReady == true
@@ -2017,25 +2837,43 @@ class MainActivity : AppCompatActivity() {
 
         player?.pause()
 
+        handler.removeCallbacks(hideControlsTask)
+        handler.removeCallbacks(progressTask)
+
         super.onStop()
     }
 
     override fun onStart() {
+
         super.onStart()
 
         if (wasPlayingBeforeStop) {
+
             player?.let {
+
                 if (it.playerError != null) it.prepare()
+
                 it.play()
             }
         }
 
         wasPlayingBeforeStop = false
+
+        if (player != null) {
+
+            handler.removeCallbacks(progressTask)
+            handler.post(progressTask)
+
+            scheduleHide()
+        }
     }
 
     override fun onDestroy() {
+
         job?.cancel()
+
         releasePlayer()
+
         images.shutdownNow()
 
         super.onDestroy()
