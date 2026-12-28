@@ -99,6 +99,7 @@ class MainActivity : AppCompatActivity() {
     private var bufferingSince = 0L
     private var stableSince = 0L
     private var foreground = false
+    private var activityResumed = false
     private var playerLogo: ImageView? = null
     private var playerGuide: TextView? = null
     private var playerGuideJob: Job? = null
@@ -219,6 +220,41 @@ class MainActivity : AppCompatActivity() {
     private var playerQuality: TextView? = null
     private var playerPlayPause: TextView? = null
     private var playerNextEpisode: TextView? = null
+    private var autoNextPanel: LinearLayout? = null
+    private var autoNextText: TextView? = null
+    private var autoNextCancelButton: TextView? = null
+    private data class AutoNextPending(val episodeId: String, val targetId: String, val deadline: Long)
+    private var autoNextPending: AutoNextPending? = null
+    private var autoNextOfferedEpisode: String? = null
+    private val autoNextTick = object : Runnable {
+        override fun run() {
+            val pending = autoNextPending ?: return
+            val current = playing
+            val exo = player
+            if (current == null || exo == null || current.id != pending.episodeId ||
+                !canAutoAdvance(exo, current)) {
+                cancelAutoNext()
+                return
+            }
+            val next = nextEpisode(current)
+            if (next == null || next.id != pending.targetId) {
+                cancelAutoNext()
+                return
+            }
+            val remaining = pending.deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) {
+                cancelAutoNext()
+                advanceEpisode(pending.targetId)
+                return
+            }
+            val seconds = (remaining + 999L) / 1000L
+            val label = next.episode?.label().orEmpty()
+            autoNextText?.text = "Sıradaki bölüm • $seconds sn\n" +
+                listOf(label, next.title).filter { it.isNotBlank() }.joinToString(" • ")
+            // Align updates to seconds; deadline is monotonic and is never extended by a UI refresh.
+            handler.postDelayed(this, (remaining - (seconds - 1L) * 1000L).coerceAtLeast(20L))
+        }
+    }
     private var playerSeek: SeekBar? = null
     private var playerTime: TextView? = null
     private var seekDragging = false
@@ -1457,7 +1493,7 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.3").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.4").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -1731,6 +1767,19 @@ class MainActivity : AppCompatActivity() {
             settings.autoReconnect = !settings.autoReconnect
             render()
         }
+        option("Otomatik sonraki bölüm", if (settings.autoNextEpisode) "Açık" else "Kapalı",
+            "Bölüm tamamlandığında aynı dizinin sağlayıcıdaki sıradaki bölümüne geç.") {
+            settings.autoNextEpisode = !settings.autoNextEpisode
+            render()
+        }
+        if (settings.autoNextEpisode) {
+            val nextDelays = listOf(5, 8, 15)
+            option("Bölüm geçiş süresi", "${settings.autoNextSeconds} saniye",
+                "Geri sayımda iptal edebilir veya hemen izleyebilirsin.") {
+                choices("Sonraki bölüm geri sayımı", nextDelays.map { "$it saniye" }.toTypedArray(),
+                    nextDelays.indexOf(settings.autoNextSeconds)) { settings.autoNextSeconds = nextDelays[it] }
+            }
+        }
         option("Tampon bellek", settings.buffer.label, "Yeni açılacak yayınlarda uygulanır.") {
             val values = NeoBuffer.values()
             choices("Tampon bellek", values.map { it.label }.toTypedArray(), values.indexOf(settings.buffer)) {
@@ -1759,7 +1808,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.3", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.4", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -2863,6 +2912,7 @@ class MainActivity : AppCompatActivity() {
             toast("Bu cihaz küçük pencere özelliğini desteklemiyor.")
             return
         }
+        cancelAutoNext()
         clearChannelNumber()
         closeChannelPanel(false)
         hideControls()
@@ -2889,6 +2939,7 @@ class MainActivity : AppCompatActivity() {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPipTransition = false
         if (isInPictureInPictureMode) {
+            cancelAutoNext()
             closeChannelPanel(false)
             hideControls()
             tapSurface?.isClickable = false
@@ -3100,10 +3151,50 @@ class MainActivity : AppCompatActivity() {
         }?.takeIf { it.url.isNotBlank() && canView(it) }
     }
 
+    // Allow automatic playback only while the ended episode is still the active,
+    // visible and focused player. No automatic playback from PiP or the background.
+    private fun canAutoAdvance(exo: ExoPlayer, current: Media): Boolean =
+        settings.autoNextEpisode && foreground && activityResumed && hasWindowFocus() &&
+            !isFinishing && !isDestroyed && !inPictureMode() && !inPipTransition &&
+            !controlsHidden && !seekDragging && autoNextPanel != null && channelPanel == null &&
+            player === exo && playing?.id == current.id &&
+            exo.currentMediaItem?.mediaId == current.id &&
+            current.kind == Kind.EPISODE && positionPlayable &&
+            exo.playbackState == Player.STATE_ENDED && exo.playerError == null &&
+            (exo.duration <= 0L || exo.currentPosition >= exo.duration - 2000L) &&
+            exo.playWhenReady
+
+    private fun cancelAutoNext(restoreFocus: Boolean = true) {
+        handler.removeCallbacks(autoNextTick)
+        autoNextPending = null
+        val panel = autoNextPanel ?: return
+        if (panel.visibility == View.VISIBLE) {
+            if (restoreFocus && isTv && panel.hasFocus() && !controlsHidden) primaryControl?.requestFocus()
+            panel.visibility = View.GONE
+        }
+    }
+
+    private fun beginAutoNext(exo: ExoPlayer, current: Media) {
+        if (autoNextPending != null || autoNextOfferedEpisode == current.id || !canAutoAdvance(exo, current)) return
+        val target = nextEpisode(current) ?: return
+        val panel = autoNextPanel ?: return
+        autoNextOfferedEpisode = current.id
+        autoNextPending = AutoNextPending(current.id, target.id,
+            SystemClock.elapsedRealtime() + settings.autoNextSeconds * 1000L)
+        panel.visibility = View.VISIBLE
+        handler.removeCallbacks(hideControlsTask)
+        if (isTv) autoNextCancelButton?.requestFocus()
+        handler.removeCallbacks(autoNextTick)
+        autoNextTick.run()
+    }
+
     private fun refreshNextEpisode() {
         val button = playerNextEpisode ?: return
         val current = playing
         val next = current?.let { nextEpisode(it) }
+        if (autoNextPending?.let { it.episodeId != current?.id || it.targetId != next?.id } == true) {
+            cancelAutoNext()
+        }
         // Do not leave remote focus on a disappearing control.
         if (next == null && button.hasFocus()) primaryControl?.requestFocus()
         button.visibility = if (next != null) View.VISIBLE else View.GONE
@@ -3113,16 +3204,20 @@ class MainActivity : AppCompatActivity() {
         } ?: "Sonraki bölüm"
     }
 
-    private fun advanceEpisode() {
+    private fun advanceEpisode(expectedId: String? = null) {
         val current = playing ?: return
         val exo = player ?: return
         val target = nextEpisode(current) ?: return
+        if (expectedId != null && target.id != expectedId) return
+        cancelAutoNext()
         savePosition()
         prepareMedia(exo, target, resumePosition(target))
         showControls()
     }
 
     private fun prepareMedia(exo: ExoPlayer, media: Media, position: Long) {
+        cancelAutoNext()
+        autoNextOfferedEpisode = null
         retryTask?.let(handler::removeCallbacks)
         retryTask = null
         retryCount = 0
@@ -3179,6 +3274,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPlaybackStateChanged(state: Int) {
                 val current = playing ?: return
                 if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
+                if (state != Player.STATE_ENDED) cancelAutoNext()
                 if (state == Player.STATE_READY) {
                     positionPlayable = true
                     retryTask?.let(handler::removeCallbacks); retryTask = null
@@ -3205,16 +3301,19 @@ class MainActivity : AppCompatActivity() {
                             playerStatus?.text = "Bölüm tamamlandı"
                         }
                         refreshNextEpisode()
+                        beginAutoNext(exo, current)
                     }
                 } else scheduleHide()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (!playWhenReady) cancelAutoNext()
                 refreshPlayerInfo()
                 scheduleHide()
             }
             override fun onPlayerError(error: PlaybackException) {
                 val current = playing ?: return
                 if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
+                cancelAutoNext()
                 showControls()
                 val http = generateSequence(error.cause) { it.cause }.take(10)
                     .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
@@ -3256,6 +3355,7 @@ class MainActivity : AppCompatActivity() {
         v.isFocusable = true
         v.isClickable = true
         v.setOnClickListener {
+            cancelAutoNext()
             clearChannelNumber()
             showControls(false)
             action()
@@ -3267,6 +3367,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun scheduleHide() {
+        if (autoNextPending != null) { handler.removeCallbacks(hideControlsTask); return }
         if (controlsHidden || numberEntry.isNotEmpty() || inPictureMode() || inPipTransition || epgDialog?.isShowing == true) return
         handler.removeCallbacks(hideControlsTask)
         if (settings.controlSeconds == 0) return
@@ -3290,6 +3391,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hideControls() {
+        cancelAutoNext(restoreFocus = false)
         handler.removeCallbacks(hideControlsTask)
         if (channelPanel != null) return
         controlsHidden = true
@@ -3357,8 +3459,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun togglePlayback() {
+        cancelAutoNext()
         val p = player ?: return
         if (p.playbackState == Player.STATE_ENDED) {
+            autoNextOfferedEpisode = null
             p.seekToDefaultPosition()
             p.play()
         } else if (p.playWhenReady) {
@@ -3375,6 +3479,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reloadPlayback() {
+        cancelAutoNext()
         retryCount = 0
         bufferingSince = 0L; stableSince = 0L
         retryTask?.let(handler::removeCallbacks)
@@ -3465,6 +3570,14 @@ class MainActivity : AppCompatActivity() {
                     return true
                 }
             }
+            if (key == KeyEvent.KEYCODE_MEDIA_NEXT && playing?.kind == Kind.EPISODE &&
+                !inPictureMode() && !inPipTransition) {
+                if (firstDown) {
+                    cancelAutoNext()
+                    advanceEpisode()
+                }
+                return true
+            }
             if (key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
                 if (firstDown) togglePlayback()
                 return true
@@ -3485,6 +3598,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showPlayerUi(media: Media) {
+        cancelAutoNext(restoreFocus = false)
+        autoNextPanel = null; autoNextText = null; autoNextCancelButton = null
         playerLayoutOrientation = resources.configuration.orientation
         clearChannelNumber()
         numberOverlay = null
@@ -3518,7 +3633,10 @@ class MainActivity : AppCompatActivity() {
         surface.isClickable = true
         surface.contentDescription = "Oynatıcı kontrollerini göster veya gizle"
         surface.setOnClickListener {
-            if (controlsHidden) showControls() else hideControls()
+            if (autoNextPending != null) {
+                cancelAutoNext()
+                showControls(false)
+            } else if (controlsHidden) showControls() else hideControls()
         }
         tapSurface = surface
         container.addView(surface, FrameLayout.LayoutParams(-1, -1))
@@ -3628,11 +3746,13 @@ class MainActivity : AppCompatActivity() {
             seek.thumbTintList = android.content.res.ColorStateList.valueOf(WHITE)
             seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) {
+                    cancelAutoNext()
                     seekDragging = true
                     handler.removeCallbacks(hideControlsTask)
                 }
                 override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
+                    cancelAutoNext()
                     val p = player ?: return
                     if (p.duration > 0 && p.isCurrentMediaItemSeekable) {
                         val target = (p.duration.toDouble() * progress / 1000.0).toLong()
@@ -3675,6 +3795,32 @@ class MainActivity : AppCompatActivity() {
                 weighted(transport, next, 0)
             }
             add(bottom, transport, bottom = 8)
+            if (media.kind == Kind.EPISODE) {
+                // Compact preview; outside the transport row so the other player controls stay unchanged.
+                val preview = row().apply {
+                    setPadding(dp(10), dp(6), dp(8), dp(6))
+                    background = shape(0xEE111F2E.toInt(), 12, LAVENDER)
+                    visibility = View.GONE
+                }
+                val info = txt("", if (isTv) 15 else 12, WHITE, true).apply {
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setPadding(0, 0, dp(8), 0)
+                }
+                autoNextText = info
+                preview.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                val playNow = playerButton("Şimdi izle", "Sonraki bölümü şimdi izle", true) {
+                    advanceEpisode()
+                }
+                preview.addView(playNow, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
+                val cancel = playerButton("İptal", "Otomatik bölüm geçişini iptal et") {
+                    toast("Otomatik geçiş iptal edildi.")
+                }
+                autoNextCancelButton = cancel
+                preview.addView(cancel)
+                autoNextPanel = preview
+                add(bottom, preview, bottom = 8)
+            }
         }
 
         // Dört küçük ayar düğmesi ve ayrı ekran oranı seçimi.
@@ -3931,6 +4077,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        cancelAutoNext(restoreFocus = false)
+        autoNextOfferedEpisode = null
+        autoNextPanel = null; autoNextText = null; autoNextCancelButton = null
         savePosition(); flushRecent(); retryTask?.let(handler::removeCallbacks); retryTask = null
         clearChannelNumber(); numberOverlay = null
         playerGuideJob?.cancel(); playerGuideJob = null
@@ -3978,6 +4127,10 @@ class MainActivity : AppCompatActivity() {
         when {
             numberEntry.isNotEmpty() -> { clearChannelNumber(); scheduleHide() }
             channelPanel != null -> closeChannelPanel()
+            autoNextPending != null -> {
+                cancelAutoNext()
+                toast("Otomatik geçiş iptal edildi.")
+            }
             playing != null && controlsHidden -> showControls()
             playing != null -> closePlayer()
             page == Page.SETTINGS -> closeSettings()
@@ -3987,7 +4140,24 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        activityResumed = true
+    }
+
+    override fun onPause() {
+        activityResumed = false
+        cancelAutoNext(restoreFocus = false)
+        super.onPause()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) cancelAutoNext(restoreFocus = false)
+    }
+
     override fun onStop() {
+        cancelAutoNext(restoreFocus = false)
         if (isTv) {
             pairDialog?.dismiss()
             pairConfirmation?.dismiss()
