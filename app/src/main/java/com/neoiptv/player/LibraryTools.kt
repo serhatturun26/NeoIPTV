@@ -1,10 +1,11 @@
-
 package com.neoiptv.player
 
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.json.JSONObject
 import java.text.Normalizer
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.Locale
 
 enum class LibrarySort(val label: String) {
@@ -13,7 +14,7 @@ enum class LibrarySort(val label: String) {
     NAME_DESC("Z–A"),
     YEAR_NEWEST("En yeni"),
     YEAR_OLDEST("En eski"),
-    IMDB_DESC("IMDb yüksekten düşüğe")
+    SCORE_DESC("Puan yüksekten düşüğe")
 }
 
 enum class LibraryKind(val label: String) {
@@ -29,6 +30,7 @@ enum class LibraryKind(val label: String) {
 
 private val marks = Regex("\\p{M}+")
 private val separators = Regex("[^\\p{L}\\p{N}]+")
+private val scoreQuery = Regex("""(?i)(?:^|\s)puan\s*:\s*(\d+(?:[.,]\d+)?)\+?(?=\s|$)""")
 
 fun searchKey(value: String): String =
     Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFD)
@@ -37,12 +39,53 @@ fun searchKey(value: String): String =
         .replace(separators, " ")
         .trim()
 
+// The source's numeric rating, not an IMDb lookup. Explicit five-point
+// scores are converted to ten points for comparisons. An unspecified
+// scale is treated as ten only for filtering/display, and disclosed in details.
+data class ProviderScore private constructor(
+    val raw: Double,
+    val declaredScale: Int?
+) {
+    val normalized: Double
+        get() = BigDecimal.valueOf(raw)
+            .multiply(BigDecimal.TEN)
+            .divide(BigDecimal.valueOf((declaredScale ?: 10).toLong()), 2, RoundingMode.HALF_UP)
+            .toDouble()
+
+    fun normalizedText(): String = numberText(normalized)
+
+    fun sourceText(): String = if (declaredScale != null)
+        "${numberText(raw)} / $declaredScale"
+    else "${numberText(raw)} (ölçek belirtilmemiş)"
+
+    companion object {
+        private val pattern = Regex("""^(\d+(?:[.,]\d+)?)\s*(?:/\s*(5|10))?$""")
+
+        private fun numberText(value: Double): String =
+            BigDecimal.valueOf(value).stripTrailingZeros().toPlainString()
+
+        fun parse(value: String?, knownScale: Int? = null): ProviderScore? {
+            if (value.isNullOrBlank() || (knownScale != null && knownScale !in listOf(5, 10)))
+                return null
+            val clean = value.trim().removeSuffix("(ölçek belirtilmemiş)").trim()
+            val match = pattern.matchEntire(clean) ?: return null
+            val explicit = match.groupValues[2].toIntOrNull()
+            if (explicit != null && knownScale != null && explicit != knownScale) return null
+            val scale = explicit ?: knownScale
+            val number = match.groupValues[1].replace(',', '.').toDoubleOrNull() ?: return null
+            if (!number.isFinite() || number <= 0.0 || number > (scale ?: 10)) return null
+            val score = ProviderScore(number, scale)
+            return score.takeIf { it.normalized > 0.0 }
+        }
+    }
+}
+
 private data class SearchRow(
     val media: Media,
     val text: String,
     val name: String,
     val year: Int?,
-    val imdb: Double?,
+    val providerScore: Double?,
     val order: Int
 )
 
@@ -58,8 +101,7 @@ class LibraryIndex private constructor(private val rows: List<SearchRow>) {
                 val info = if (media.kind == Kind.LIVE) null
                     else details[media.id] ?: MovieInfo.basic(media)
                 val year = info?.year?.toIntOrNull()?.takeIf { it in 1800..2099 }
-                val score = info?.imdbRating?.replace(',', '.')?.toDoubleOrNull()
-                    ?.takeIf { it.isFinite() && it > 0 && it <= 10 }
+                val score = ProviderScore.parse(info?.providerRating)?.normalized
                 val title = info?.title?.takeIf { it.isNotBlank() } ?: media.title
                 val text = searchKey(listOf(media.title, title, media.category,
                     info?.year.orEmpty(), info?.genre.orEmpty(),
@@ -75,15 +117,24 @@ class LibraryIndex private constructor(private val rows: List<SearchRow>) {
         category: String,
         sort: LibrarySort,
         kind: LibraryKind,
-        minImdb: Double
+        minProviderScore: Double
     ): List<Media> {
-        val tokens = searchKey(query).split(' ').filter { it.isNotBlank() }
+        // Optional typed filter, e.g. "aksiyon puan:8" means score >= 8.
+        var minimum = minProviderScore
+        val plainQuery = scoreQuery.replace(query) { match ->
+            val value = match.groupValues[1].replace(',', '.').toDoubleOrNull()
+            if (value != null && value.isFinite() && value in 0.0..10.0) {
+                minimum = maxOf(minimum, value)
+                " "
+            } else match.value
+        }
+        val tokens = searchKey(plainQuery).split(' ').filter { it.isNotBlank() }
         val matches = ArrayList<SearchRow>()
         rows.forEachIndexed { index, row ->
             if (index % 256 == 0) currentCoroutineContext().ensureActive()
             if ((category == "Tümü" || row.media.category == category) &&
                 kind.matches(row.media.kind) &&
-                (minImdb <= 0 || (row.imdb ?: -1.0) >= minImdb) &&
+                (minimum <= 0 || (row.providerScore ?: -1.0) >= minimum) &&
                 tokens.all { row.text.contains(it) }) {
                 matches.add(row)
             }
@@ -98,8 +149,8 @@ class LibraryIndex private constructor(private val rows: List<SearchRow>) {
                 matches.sortWith(compareByDescending<SearchRow> { it.year ?: -1 }.thenBy { it.order })
             LibrarySort.YEAR_OLDEST ->
                 matches.sortWith(compareBy<SearchRow> { it.year ?: Int.MAX_VALUE }.thenBy { it.order })
-            LibrarySort.IMDB_DESC ->
-                matches.sortWith(compareByDescending<SearchRow> { it.imdb ?: -1.0 }.thenBy { it.order })
+            LibrarySort.SCORE_DESC ->
+                matches.sortWith(compareByDescending<SearchRow> { it.providerScore ?: -1.0 }.thenBy { it.order })
         }
         currentCoroutineContext().ensureActive()
         return matches.map { it.media }
