@@ -18,6 +18,7 @@ import android.graphics.drawable.StateListDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -39,6 +40,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -50,11 +52,6 @@ import okhttp3.Request
 import org.json.JSONArray
 import java.util.concurrent.Executors
 
-private val BG = Color.rgb(11,16,32)
-private val PANEL = Color.rgb(26,34,54)
-private val PANEL2 = Color.rgb(36,46,72)
-private val PURPLE = Color.rgb(120,104,245)
-private val LAVENDER = Color.rgb(185,174,255)
 private val MUTED = Color.rgb(170,181,205)
 private val WHITE = Color.WHITE
 private val GREEN = Color.rgb(83,213,169)
@@ -62,12 +59,31 @@ private val GREEN = Color.rgb(83,213,169)
 private enum class Page(val label: String, val glyph: String) {
     HOME("Ana sayfa", "⌂"), LIVE("Canlı TV", "▣"), MOVIES("Filmler", "▶"),
     SERIES("Diziler", "▤"), FAVORITES("Favoriler", "★"), RECENT("Son izlenen", "◷"),
-    GUIDE("TV Rehberi", "▦"), PROFILES("Hesaplar", "⚙")
+    GUIDE("TV Rehberi", "▦"), PROFILES("Hesaplar", "⚙"), SETTINGS("Ayarlar", "⚙")
 }
 
 @UnstableApi
 class MainActivity : AppCompatActivity() {
     private val api = Catalog()
+    private val settings by lazy { NeoSettings(this) }
+    private val BG get() = settings.theme.bg
+    private val PANEL get() = settings.theme.panel
+    private val PANEL2 get() = settings.theme.panel2
+    private val PURPLE get() = settings.theme.accent
+    private val LAVENDER get() = settings.theme.highlight
+    private val unlockedProfiles = mutableSetOf<String>()
+    private var liveIndex = emptyMap<String, Media>()
+    private var launchLastChannel = false
+    private var bufferingSince = 0L
+    private var stableSince = 0L
+    private var foreground = false
+    private var playerLogo: ImageView? = null
+    private var playerGuide: TextView? = null
+    private var playerGuideJob: Job? = null
+    private var guideMediaId: String? = null
+    private var guideText = ""
+    private var guideCheckedAt = 0L
+    private val guideCache = linkedMapOf<String, Pair<Long, List<EpgProgram>>>()
     private lateinit var vault: Vault
     private val prefs by lazy { getSharedPreferences("neo_v2", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
@@ -117,6 +133,10 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             if (player == null || playing == null) return
             refreshPlayerInfo()
+            monitorPlayback()
+            val media = playing
+            if (media?.kind == Kind.LIVE && SystemClock.elapsedRealtime() - guideCheckedAt > 120000L)
+                updateGuide(media)
             handler.postDelayed(this, 1000L)
         }
     }
@@ -152,6 +172,7 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) { notice = "Kayıtlı hesaplar okunamadı. Yeniden hesap ekleyebilirsin." }
         source = profiles.firstOrNull { it.id == prefs.getString("active", "") } ?: profiles.firstOrNull()
         readSaved()
+        launchLastChannel = settings.resumeLive && source != null
         immersive(false)
         if (source != null) fetch(Kind.LIVE) else render()
     }
@@ -205,6 +226,8 @@ class MainActivity : AppCompatActivity() {
     private fun render() {
         if (playing != null || isFinishing || isDestroyed) return
         catalogGrid = null; adapter = null; navSelected = null
+        window.statusBarColor = BG
+        window.navigationBarColor = BG
         root = col().apply { setBackgroundColor(BG) }
         val header = row().apply { setPadding(dp(16), dp(12), dp(16), dp(8)) }
         val brand = txt("NEO", 25, WHITE, true)
@@ -265,6 +288,7 @@ class MainActivity : AppCompatActivity() {
         when (page) {
             Page.HOME -> home()
             Page.PROFILES -> profilePage()
+            Page.SETTINGS -> settingsPage()
             else -> catalogPage()
         }
         if (isTv && currentFocus == null) navSelected?.requestFocus()
@@ -290,7 +314,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(22), dp(20), dp(22), dp(20))
             background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.rgb(66,52,133), Color.rgb(25,33,61), BG)).apply {
+                intArrayOf(PURPLE, PANEL, BG)).apply {
                 cornerRadius = dp(20).toFloat()
             }
         }
@@ -300,13 +324,17 @@ class MainActivity : AppCompatActivity() {
             if (source == null) pickSourceType() else go(Page.LIVE)
         }
         hero.addView(heroAction, LinearLayout.LayoutParams(if (isTv) dp(220) else -1, -2))
-        add(inner, hero, bottom = 18)
+        add(inner, hero, bottom = 12)
+        lastLive()?.let { last ->
+            add(inner, button("▶  Son kanal: ${last.title}", true) { openMedia(last) }
+                .apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, bottom = 12)
+        }
         line(inner, "İçerik", 20); gap(inner)
         val destinations = listOf(
-            Triple(Page.LIVE, "Canlı TV", 0xFF4940A1.toInt()),
-            Triple(Page.MOVIES, "Filmler", 0xFF24436C.toInt()),
-            Triple(Page.SERIES, "Diziler", 0xFF51355D.toInt()),
-            Triple(Page.FAVORITES, "Favoriler", 0xFF51432F.toInt())
+            Triple(Page.LIVE, "Canlı TV", PURPLE),
+            Triple(Page.MOVIES, "Filmler", PANEL2),
+            Triple(Page.SERIES, "Diziler", PANEL2),
+            Triple(Page.FAVORITES, "Favoriler", PANEL2)
         )
         destinations.chunked(if (isTv) 4 else 2).forEach { chunk ->
             val strip = row()
@@ -328,8 +356,9 @@ class MainActivity : AppCompatActivity() {
         val tools = row()
         weighted(tools, button("▦  TV Rehberi") { go(Page.GUIDE) })
         weighted(tools, button("⚙  Hesaplar") { go(Page.PROFILES) }, 0)
-        add(inner, tools, bottom = 12)
-        val categories = cache[Kind.LIVE].orEmpty().map { it.category }.distinct().take(8)
+        add(inner, tools, bottom = 8)
+        add(inner, button("⚙  Uygulama ayarları") { go(Page.SETTINGS) }, bottom = 12)
+        val categories = cache[Kind.LIVE].orEmpty().filter(::canView).map { it.category }.distinct().take(8)
         if (categories.isNotEmpty()) {
             line(inner, "Canlı TV kategorileri", 18)
             gap(inner, 8)
@@ -349,8 +378,9 @@ class MainActivity : AppCompatActivity() {
         heading.addView(txt("Son izlenenler", 20, WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
         heading.addView(button("Tümü") { go(Page.RECENT) })
         add(inner, heading, bottom = 8)
-        if (recent.isEmpty()) add(inner, txt("İzlediğin yayınlar burada görünecek.", 14, MUTED, false), bottom = 10)
-        else recent.values.take(3).forEach { media ->
+        val visibleRecent = recent.values.filter(::canView)
+        if (visibleRecent.isEmpty()) add(inner, txt("İzlediğin yayınlar burada görünecek.", 14, MUTED, false), bottom = 10)
+        else visibleRecent.take(3).forEach { media ->
             val r = row().apply {
                 background = selector(PANEL); isFocusable = true; isClickable = true
                 setPadding(dp(10), dp(8), dp(10), dp(8))
@@ -369,6 +399,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun go(target: Page) {
+        launchLastChannel = false
         job?.cancel(); generation++; busy = false
         page = target; series = null; episodes = emptyList(); query = ""; category = "Tümü"; notice = ""
         val kind = pageKind()
@@ -383,12 +414,12 @@ class MainActivity : AppCompatActivity() {
         else -> null
     }
 
-    private fun data(): List<Media> = when {
+    private fun data(): List<Media> = (when {
         series != null -> episodes
         page == Page.FAVORITES -> savedFavorites.values.toList()
         page == Page.RECENT -> recent.values.toList()
         else -> pageKind()?.let { cache[it] }.orEmpty()
-    }
+    }).filter(::canView)
 
     private fun filtered(): List<Media> = data().filter {
         (category == "Tümü" || it.category == category) &&
@@ -456,7 +487,13 @@ class MainActivity : AppCompatActivity() {
             setDrawSelectorOnTop(true)
             descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             setOnItemClickListener { _, _, position, _ ->
-                (adapter?.getItem(position) as? Media)?.let { if (page == Page.GUIDE) showEpg(it) else openMedia(it) }
+                (adapter?.getItem(position) as? Media)?.let {
+                    when {
+                        page == Page.GUIDE -> showEpg(it)
+                        it.kind == Kind.MOVIE || it.kind == Kind.SERIES -> cinemaDetails(it)
+                        else -> openMedia(it)
+                    }
+                }
             }
             setOnItemLongClickListener { _, _, position, _ ->
                 (adapter?.getItem(position) as? Media)?.let { mediaOptions(it) }; true
@@ -502,7 +539,7 @@ class MainActivity : AppCompatActivity() {
             val art = card.getChildAt(0) as FrameLayout
             val image = art.getChildAt(1) as ImageView
             val isPoster = media.kind in listOf(Kind.MOVIE, Kind.SERIES, Kind.EPISODE)
-            art.layoutParams = LinearLayout.LayoutParams(-1, dp(if (isPoster) { if (isTv) 150 else 148 } else { if (isTv) 88 else 74 }))
+            art.layoutParams = LinearLayout.LayoutParams(-1, dp(if (isPoster) { if (isTv) 202 else 190 } else { if (isTv) 88 else 74 }))
             image.scaleType = if (isPoster) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
             (card.getChildAt(1) as TextView).text = (if (savedFavorites.containsKey(media.id)) "★ " else "") + media.title
             (card.getChildAt(2) as TextView).text = media.category
@@ -555,11 +592,356 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 if (token != generation) return@launch
-                cache.putAll(result); notice = ""
+                cache.putAll(result)
+                liveIndex = cache[Kind.LIVE].orEmpty().associateBy { it.id }
+                notice = ""
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) { if (token == generation) notice = "Yayın listesi yüklenemedi. Bağlantıyı ve hesap bilgilerini kontrol et." }
-            finally { if (token == generation) { busy = false; render() } }
+            finally {
+                if (token == generation) {
+                    busy = false
+                    render()
+                    if (kind == Kind.LIVE && launchLastChannel) {
+                        launchLastChannel = false
+                        if (page == Page.HOME && foreground && notice.isBlank()) {
+                            lastLive()?.let { startPlayer(it, 0L) }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private fun canView(media: Media): Boolean {
+        val id = source?.id ?: return true
+        if (media.kind != Kind.LIVE || id in unlockedProfiles) return true
+        val locked = settings.lockedCategories(id)
+        if (locked.isEmpty()) return true
+        val latest = liveIndex[media.id] ?: return false
+        return latest.category !in locked
+    }
+
+    private fun lastLive(): Media? {
+        val available = cache[Kind.LIVE].orEmpty()
+        val availableById = available.associateBy { it.id }
+        return recent.values.asSequence().filter { it.kind == Kind.LIVE }
+            .mapNotNull { availableById[it.id] }.firstOrNull(::canView)
+    }
+
+    private fun settingsPage() {
+        val inner = scrollBody()
+        line(inner, "Ayarlar", if (isTv) 27 else 23)
+        gap(inner, 12)
+        fun option(label: String, value: String, detail: String = "", action: () -> Unit) {
+            val card = col().apply {
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                background = selector(PANEL, 14)
+                isFocusable = true
+                isClickable = true
+                contentDescription = "$label, $value"
+                setOnClickListener { action() }
+            }
+            val header = row()
+            header.addView(txt(label, 16, WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
+            header.addView(txt("$value  ›", 14, LAVENDER, true))
+            add(card, header)
+            if (detail.isNotBlank()) {
+                gap(card, 5)
+                add(card, txt(detail, 12, MUTED))
+            }
+            add(inner, card, bottom = 9)
+        }
+        fun choices(title: String, labels: Array<String>, selected: Int, action: (Int) -> Unit) {
+            AlertDialog.Builder(this).setTitle(title)
+                .setSingleChoiceItems(labels, selected) { d, index ->
+                    d.dismiss()
+                    action(index)
+                    render()
+                }.setNegativeButton("İptal", null).show()
+        }
+
+        line(inner, "Görünüm", 18); gap(inner, 8)
+        option("Renk teması", settings.theme.label) {
+            val values = NeoTheme.values()
+            choices("Renk teması", values.map { it.label }.toTypedArray(),
+                values.indexOf(settings.theme)) { settings.theme = values[it] }
+        }
+        val modes = arrayOf("Orijinal", "Yakınlaştır", "Ekrana yay")
+        option("Görüntü oranı", modes[settings.pictureMode]) {
+            choices("Varsayılan görüntü oranı", modes, settings.pictureMode) { settings.pictureMode = it }
+        }
+        val seconds = listOf(3, 5, 8, 0)
+        val delayLabels = arrayOf("3 saniye", "5 saniye", "8 saniye", "Gizleme")
+        option("Kontrol çubuğu", delayLabels[seconds.indexOf(settings.controlSeconds)]) {
+            choices("Kontrol çubuğunu gizle", delayLabels,
+                seconds.indexOf(settings.controlSeconds)) { settings.controlSeconds = seconds[it] }
+        }
+        gap(inner, 8)
+        line(inner, "Oynatma", 18); gap(inner, 8)
+        option("Otomatik yeniden bağlan", if (settings.autoReconnect) "Açık" else "Kapalı",
+            "Bağlantı hatası veya uzun yüklenmede en fazla üç deneme.") {
+            settings.autoReconnect = !settings.autoReconnect
+            render()
+        }
+        option("Tampon bellek", settings.buffer.label, "Yeni açılacak yayınlarda uygulanır.") {
+            val values = NeoBuffer.values()
+            choices("Tampon bellek", values.map { it.label }.toTypedArray(), values.indexOf(settings.buffer)) {
+                settings.buffer = values[it]
+            }
+        }
+        option("Son kanalla aç", if (settings.resumeLive) "Açık" else "Kapalı",
+            "Uygulama ilk açıldığında son izlenen uygun canlı kanala dön.") {
+            settings.resumeLive = !settings.resumeLive
+            render()
+        }
+        gap(inner, 8)
+        line(inner, "Ebeveyn kontrolü", 18); gap(inner, 8)
+        val profile = source
+        if (profile != null) {
+            val locks = settings.lockedCategories(profile.id)
+            option("Canlı TV kategori kilidi", "${locks.size} kategori",
+                "Bu hesaptaki seçili canlı TV kategorilerini PIN ile gizle.") {
+                parentalMenu(profile)
+            }
+            if (profile.id in unlockedProfiles) option("Kategorileri tekrar kilitle", "Kilitle") {
+                unlockedProfiles.remove(profile.id)
+                render()
+            }
+        } else {
+            add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
+        }
+        gap(inner, 12)
+        add(inner, txt("NEO IPTV 3.1", 14, MUTED, true))
+    }
+
+    private fun pinInput(title: String, onPin: (String) -> Unit) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            filters = arrayOf(android.text.InputFilter.LengthFilter(6))
+            hint = "4–6 rakam"
+            setSingleLine(true)
+        }
+        val holder = col().apply { setPadding(dp(20), dp(8), dp(20), 0); addView(input) }
+        val dialog = AlertDialog.Builder(this).setTitle(title).setView(holder)
+            .setNegativeButton("İptal", null).setPositiveButton("Tamam", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val pin = input.text.toString()
+                if (!pin.matches(Regex("[0-9]{4,6}"))) {
+                    input.error = "4–6 rakam gir."
+                } else {
+                    dialog.dismiss()
+                    onPin(pin)
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun parentalMenu(profile: Source) {
+        val key = "pin:${profile.id}"
+        val stored = try { vault.get(key) } catch (_: Exception) {
+            toast("PIN kaydı okunamadı."); return
+        }
+        if (stored == null && settings.lockedCategories(profile.id).isNotEmpty()) {
+            toast("PIN kaydı eksik. Kategoriler güvenlik nedeniyle kilitli kalır.")
+            return
+        }
+        if (stored == null) {
+            pinInput("Yeni kategori PIN'i") { pin ->
+                pinInput("PIN'i tekrar gir") { confirmation ->
+                    if (confirmation != pin) toast("PIN'ler uyuşmuyor.")
+                    else {
+                        try {
+                            vault.put(key, pin)
+                            unlockedProfiles.add(profile.id)
+                            selectLockedCategories(profile)
+                        } catch (_: Exception) { toast("PIN kaydedilemedi.") }
+                    }
+                }
+            }
+            return
+        }
+        if (profile.id in unlockedProfiles) {
+            selectLockedCategories(profile)
+        } else pinInput("Kategori PIN'i") { pin ->
+            if (pin == stored) {
+                unlockedProfiles.add(profile.id)
+                selectLockedCategories(profile)
+            } else toast("Hatalı PIN.")
+        }
+    }
+
+    private fun selectLockedCategories(profile: Source) {
+        if (source?.id != profile.id) return
+        val old = settings.lockedCategories(profile.id)
+        val categories = (cache[Kind.LIVE].orEmpty().map { it.category } + old).distinct().sorted()
+        if (categories.isEmpty()) {
+            toast("Önce canlı TV listesi yüklenmeli.")
+            fetch(Kind.LIVE)
+            return
+        }
+        val selected = old.toMutableSet()
+        val checked = categories.map { it in selected }.toBooleanArray()
+        AlertDialog.Builder(this).setTitle("Gizlenecek canlı TV kategorileri")
+            .setMultiChoiceItems(categories.toTypedArray(), checked) { _, i, enabled ->
+                if (enabled) selected.add(categories[i]) else selected.remove(categories[i])
+            }
+            .setPositiveButton("Kaydet ve kilitle") { _, _ ->
+                settings.setLockedCategories(profile.id, selected)
+                unlockedProfiles.remove(profile.id)
+                render()
+            }
+            .setNeutralButton("Bu oturumda aç") { _, _ ->
+                unlockedProfiles.add(profile.id)
+                render()
+            }
+            .setNegativeButton("İptal") { _, _ ->
+                unlockedProfiles.remove(profile.id)
+                render()
+            }
+            .setOnCancelListener {
+                unlockedProfiles.remove(profile.id)
+                render()
+            }.show()
+    }
+
+    private fun cinemaDetails(media: Media) {
+        val content = col().apply {
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+        }
+        val banner = row()
+        val cover = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = shape(PANEL2, 12)
+            clipToOutline = true
+        }
+        if (media.image.isNotBlank()) {
+            banner.addView(cover, LinearLayout.LayoutParams(dp(if (isTv) 124 else 90),
+                dp(if (isTv) 180 else 135)).apply { marginEnd = dp(14) })
+            loadImage(cover, media.image)
+        }
+        val info = col()
+        add(info, txt(media.title, if (isTv) 24 else 19, WHITE, true), bottom = 8)
+        add(info, txt(media.category, 13, LAVENDER), bottom = 5)
+        val position = prefs.getLong("position:${media.id}", 0)
+        if (media.kind == Kind.MOVIE && position > 30000L)
+            add(info, txt("Son konum: ${playbackTime(position)}", 13, GREEN, true))
+        banner.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+        add(content, banner, bottom = 14)
+        if (media.detail.isNotBlank()) {
+            add(content, txt(media.detail.take(3000), 14, MUTED), bottom = 10)
+        }
+        val scroll = ScrollView(this).apply { addView(content) }
+        val dialog = AlertDialog.Builder(this).setView(scroll)
+            .setNegativeButton("Kapat", null).create()
+        add(content, button(if (media.kind == Kind.SERIES) "Bölümleri aç" else "▶  İzle", true) {
+            dialog.dismiss()
+            openMedia(media)
+        }, bottom = 8)
+        add(content, button(if (savedFavorites.containsKey(media.id)) "★ Favoriden çıkar" else "☆ Favorilere ekle") {
+            dialog.dismiss()
+            toggleFavorite(media)
+        })
+        dialog.show()
+    }
+
+    private fun applyGuideText() {
+        playerGuide?.text = guideText
+        playerGuide?.visibility = if (guideText.isBlank()) View.GONE else View.VISIBLE
+    }
+
+    private fun updateGuide(media: Media) {
+        playerGuideJob?.cancel()
+        guideCheckedAt = SystemClock.elapsedRealtime()
+        guideMediaId = media.id
+        guideText = ""
+        applyGuideText()
+        val profile = source ?: return
+        if (!profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank()) return
+        fun display(programs: List<EpgProgram>) {
+            if (playing?.id != media.id || guideMediaId != media.id) return
+            val now = System.currentTimeMillis()
+            val current = programs.firstOrNull { it.isNow(now) }
+            val next = programs.firstOrNull { (it.startMs ?: 0L) > now }
+            guideText = when {
+                current != null -> "Şimdi: ${current.title}" +
+                    (next?.let { "\nSonra: ${it.title}" } ?: "")
+                next != null -> "Sıradaki: ${next.title}"
+                else -> ""
+            }
+            applyGuideText()
+        }
+        val cached = guideCache[media.id]
+        if (cached != null && SystemClock.elapsedRealtime() - cached.first < 120000L) {
+            display(cached.second)
+            return
+        }
+        playerGuideJob = lifecycleScope.launch {
+            try {
+                // Art arda kanal değişiminde her kanal için gereksiz istek gönderme.
+                kotlinx.coroutines.delay(700L)
+                val programs = withContext(Dispatchers.IO) { api.epg(profile, media) }
+                if (guideCache.size >= 100) guideCache.keys.firstOrNull()?.let { guideCache.remove(it) }
+                guideCache[media.id] = SystemClock.elapsedRealtime() to programs
+                display(programs)
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { /* EPG yoksa video etkilenmez. */ }
+        }
+    }
+
+    private fun monitorPlayback() {
+        val p = player ?: return
+        val media = playing ?: return
+        if (!foreground && !inPictureMode()) return
+        if (p.currentMediaItem?.mediaId != media.id) return
+        val now = SystemClock.elapsedRealtime()
+        if (p.isPlaying) {
+            bufferingSince = 0L
+            if (stableSince == 0L) stableSince = now
+            if (now - stableSince >= 30000L) retryCount = 0
+            return
+        }
+        stableSince = 0L
+        if (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING) {
+            if (bufferingSince == 0L) bufferingSince = now
+            if (settings.autoReconnect && retryTask == null &&
+                now - bufferingSince >= settings.buffer.stallMs) {
+                bufferingSince = now
+                if (retryCount < 3) scheduleRetry(p, media, "Yayın uzun süredir yükleniyor")
+                else {
+                    playerStatus?.text = "Yayın yüklenemedi • Yenile ile tekrar dene."
+                    showControls(false)
+                }
+            }
+        } else bufferingSince = 0L
+    }
+
+    private fun scheduleRetry(exo: ExoPlayer, media: Media, reason: String) {
+        if (!foreground && !inPictureMode()) return
+        if (!settings.autoReconnect || !exo.playWhenReady || retryCount >= 3) {
+            playerStatus?.text = "$reason • Yenile ile tekrar dene."
+            return
+        }
+        if (retryTask != null) return
+        retryCount++
+        stableSince = 0L
+        playerStatus?.text = "$reason • $retryCount/3"
+        val task = Runnable {
+            retryTask = null
+            if (player === exo && playing?.id == media.id && (foreground || inPictureMode()) &&
+                exo.currentMediaItem?.mediaId == media.id && !isFinishing && !isDestroyed && exo.playWhenReady) {
+                bufferingSince = SystemClock.elapsedRealtime()
+                val oldPosition = exo.currentPosition.coerceAtLeast(0L)
+                exo.stop()
+                if (media.kind == Kind.LIVE) exo.seekToDefaultPosition()
+                else exo.seekTo(oldPosition)
+                exo.prepare()
+                exo.play()
+            }
+        }
+        retryTask = task
+        handler.postDelayed(task, retryCount * 2500L)
     }
 
     private fun profilePage() {
@@ -660,10 +1042,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun activate(profile: Source, preloaded: List<Media>? = null) {
         job?.cancel(); generation++
+        unlockedProfiles.clear(); guideCache.clear()
         source = profile; prefs.edit().putString("active", profile.id).apply()
         cache.clear()
+        liveIndex = emptyMap()
         if (preloaded != null) cache.putAll(listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES)
             .associateWith { k -> preloaded.filter { it.kind == (if (k == Kind.SERIES) Kind.EPISODE else k) } })
+        liveIndex = cache[Kind.LIVE].orEmpty().associateBy { it.id }
         readSaved(); go(Page.HOME)
         if (preloaded == null) fetch(Kind.LIVE)
     }
@@ -680,9 +1065,13 @@ class MainActivity : AppCompatActivity() {
                     profiles.clear(); profiles.addAll(old); toast("Hesap silinemedi."); return@setPositiveButton
                 }
                 vault.remove("favorites:${profile.id}"); vault.remove("recent:${profile.id}")
+                vault.remove("pin:${profile.id}")
+                settings.setLockedCategories(profile.id, emptySet())
+                unlockedProfiles.remove(profile.id)
+                guideCache.clear()
                 if (source?.id == profile.id) {
                     source = profiles.firstOrNull()
-                    cache.clear(); readSaved()
+                    cache.clear(); liveIndex = emptyMap(); readSaved()
                     prefs.edit().putString("active", source?.id).apply()
                 }
                 go(Page.PROFILES)
@@ -732,6 +1121,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openMedia(media: Media) {
+        if (!canView(media)) { toast("Bu kategori kilitli."); return }
         if (media.kind == Kind.SERIES) {
             val profile = source ?: return
             job?.cancel(); val token = ++generation
@@ -766,6 +1156,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showEpg(media: Media) {
+        if (!canView(media)) { toast("Bu kategori kilitli."); return }
         val profile = source ?: return
         if (!profile.xtream || media.streamId.isBlank()) {
             toast("Bu kaynaktan EPG bilgisi alınamıyor.")
@@ -920,6 +1311,7 @@ class MainActivity : AppCompatActivity() {
             hideControls()
             tapSurface?.isClickable = false
             handler.removeCallbacks(progressTask)
+            handler.post(progressTask)
         } else if (playing != null) {
             tapSurface?.isClickable = true
             if (newConfig.orientation != playerLayoutOrientation) {
@@ -979,7 +1371,7 @@ class MainActivity : AppCompatActivity() {
     // Keep zapping inside the active category, even after leaving the channel grid.
     private fun allLiveChannels(media: Media): List<Media> =
         (cache[Kind.LIVE].orEmpty() + media)
-            .filter { it.kind == Kind.LIVE && it.url.isNotBlank() }
+            .filter { it.kind == Kind.LIVE && it.url.isNotBlank() && canView(it) }
             .distinctBy { it.id }
 
     private fun initialZapList(media: Media): List<Media> {
@@ -1012,6 +1404,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePlaybackLabels(media: Media) {
         playerTitle?.text = media.title
+        playerLogo?.let {
+            it.visibility = if (media.image.isBlank()) View.GONE else View.VISIBLE
+            loadImage(it, media.image)
+        }
         playerCategory?.text = media.category
         playerFavorite?.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
         playerStatus?.text = "Bağlanıyor…"
@@ -1022,8 +1418,10 @@ class MainActivity : AppCompatActivity() {
         retryTask?.let(handler::removeCallbacks)
         retryTask = null
         retryCount = 0
+        bufferingSince = 0L; stableSince = 0L
         playing = media
         updatePlaybackLabels(media)
+        updateGuide(media)
         rememberMedia(media)
         val item = MediaItem.Builder().setMediaId(media.id).setUri(media.url).apply {
             if (media.hls || media.url.toHttpUrlOrNull()?.encodedPath?.endsWith(".m3u8", true) == true)
@@ -1035,22 +1433,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun switchLive(media: Media) {
-        if (media.kind != Kind.LIVE || media.url.isBlank()) return
+        if (media.kind != Kind.LIVE || media.url.isBlank() || !canView(media)) return
         val exo = player ?: return
         if (playing?.id == media.id) return
         retryTask?.let(handler::removeCallbacks)
         retryTask = null
         exo.stop()
         prepareMedia(exo, media, 0)
+        showZapInfo()
     }
 
     private fun startPlayer(media: Media, position: Long) {
+        if (!canView(media)) { toast("Bu kategori kilitli."); return }
         releasePlayer()
         controlsHidden = false
-        pictureMode = 0
+        pictureMode = settings.pictureMode
         zapChannels = if (media.kind == Kind.LIVE) initialZapList(media) else emptyList()
         playing = media
-        val exo = ExoPlayer.Builder(this).build()
+        val buffer = settings.buffer
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(buffer.minMs, buffer.maxMs, buffer.startMs, buffer.rebufferMs)
+            .build()
+        val exo = ExoPlayer.Builder(this).setLoadControl(loadControl).build()
         player = exo
         if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         showPlayerUi(media)
@@ -1059,7 +1463,8 @@ class MainActivity : AppCompatActivity() {
                 val current = playing ?: return
                 if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
                 playerStatus?.text = when (state) {
-                    Player.STATE_BUFFERING -> "Bağlanıyor…"
+                    Player.STATE_BUFFERING -> if (retryCount > 0)
+                        "Yeniden bağlanıyor • $retryCount/3" else "Bağlanıyor…"
                     Player.STATE_READY -> if (current.kind == Kind.LIVE) "CANLI" else "Oynatılıyor"
                     Player.STATE_ENDED -> "Yayın sona erdi"
                     else -> "Hazır"
@@ -1068,8 +1473,10 @@ class MainActivity : AppCompatActivity() {
                     if (state == Player.STATE_READY && current.kind == Kind.LIVE)
                         0xFFC43251.toInt() else 0xD82B354B.toInt(), 7)
                 refreshPlayerInfo()
-                if (state == Player.STATE_ENDED) showControls()
-                else scheduleHide()
+                if (state == Player.STATE_ENDED) {
+                    showControls()
+                    if (current.kind == Kind.LIVE) scheduleRetry(exo, current, "Yayın sona erdi")
+                } else scheduleHide()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 refreshPlayerInfo()
@@ -1079,17 +1486,8 @@ class MainActivity : AppCompatActivity() {
                 val current = playing ?: return
                 if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
                 showControls(false)
-                if (retryCount < 3 && error.errorCode in 2000..2999) {
-                    retryCount++
-                    playerStatus?.text = "Bağlantı kesildi • yeniden deneniyor ($retryCount/3)"
-                    retryTask?.let(handler::removeCallbacks)
-                    retryTask = Runnable {
-                        if (player === exo && playing?.id == current.id &&
-                            exo.currentMediaItem?.mediaId == current.id && !isFinishing && !isDestroyed) {
-                            if (current.kind == Kind.LIVE) exo.seekToDefaultPosition()
-                            exo.prepare(); exo.play()
-                        }
-                    }.also { handler.postDelayed(it, retryCount * 2500L) }
+                if (error.errorCode in 2000..2999) {
+                    scheduleRetry(exo, current, "Bağlantı kesildi")
                 } else playerStatus?.text = "Yayın açılamadı (${error.errorCode}). Yenile ile tekrar dene."
             }
         })
@@ -1127,10 +1525,11 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleHide() {
         if (controlsHidden || inPictureMode() || inPipTransition || epgDialog?.isShowing == true) return
         handler.removeCallbacks(hideControlsTask)
+        if (settings.controlSeconds == 0) return
         val p = player ?: return
         if (channelPanel == null && p.playerError == null &&
-            p.playbackState != Player.STATE_ENDED && p.playWhenReady) {
-            handler.postDelayed(hideControlsTask, 4500L)
+            p.playbackState == Player.STATE_READY && p.playWhenReady) {
+            handler.postDelayed(hideControlsTask, settings.controlSeconds * 1000L)
         }
     }
 
@@ -1178,9 +1577,12 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPlayerInfo() {
         val p = player ?: return
         val media = playing ?: return
-        playerCategory?.text = media.category
+        playerCategory?.text = if (media.kind == Kind.LIVE) {
+            val number = zapChannels.indexOfFirst { it.id == media.id } + 1
+            if (number > 0) "Kanal $number · ${media.category}" else media.category
+        } else media.category
         val height = p.videoSize.height
-        playerQuality?.text = if (height > 0) "${height}p" else "—"
+        playerQuality?.text = if (height >= 2160) "4K" else if (height > 0) "${height}p" else "—"
         playerPlayPause?.text = if (p.playWhenReady) "Ⅱ" else "▶"
         playerPlayPause?.contentDescription = if (p.playWhenReady) "Duraklat" else "Oynat"
         val duration = p.duration
@@ -1198,6 +1600,8 @@ class MainActivity : AppCompatActivity() {
     private fun togglePlayback() {
         val p = player ?: return
         if (p.playWhenReady) {
+            retryTask?.let(handler::removeCallbacks); retryTask = null
+            bufferingSince = 0L; stableSince = 0L
             p.pause()
         } else {
             if (p.playbackState == Player.STATE_ENDED) p.seekToDefaultPosition()
@@ -1210,10 +1614,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun reloadPlayback() {
         retryCount = 0
+        bufferingSince = 0L; stableSince = 0L
         retryTask?.let(handler::removeCallbacks)
         retryTask = null
         player?.let { p ->
+            val oldPosition = p.currentPosition.coerceAtLeast(0L)
+            p.stop()
             if (playing?.kind == Kind.LIVE) p.seekToDefaultPosition()
+            else p.seekTo(oldPosition)
             p.prepare()
             p.play()
         }
@@ -1221,6 +1629,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun changePictureMode() {
         pictureMode = (pictureMode + 1) % 3
+        settings.pictureMode = pictureMode
         applyPictureMode()
         toast(when (pictureMode) {
             1 -> "Ekranı doldur • kırpabilir"
@@ -1329,6 +1738,14 @@ class MainActivity : AppCompatActivity() {
         top.setPadding(dp(margin), dp(if (isTv) 20 else 12), dp(margin), dp(34))
         val header = row()
         header.addView(playerButton("‹", "Oynatıcıdan çık") { closePlayer() })
+        playerLogo = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            background = shape(PANEL, 10)
+            visibility = if (media.image.isBlank()) View.GONE else View.VISIBLE
+        }
+        header.addView(playerLogo!!, LinearLayout.LayoutParams(dp(if (isTv) 60 else 44), dp(if (isTv) 48 else 36))
+            .apply { marginStart = dp(8) })
+        loadImage(playerLogo!!, media.image)
         val textBlock = col()
         textBlock.setPadding(dp(12), 0, dp(8), 0)
         playerCategory = txt(media.category, 12, LAVENDER, true)
@@ -1370,6 +1787,13 @@ class MainActivity : AppCompatActivity() {
         playerQuality?.background = shape(0xC5222B40.toInt(), 7)
         metadata.addView(playerQuality!!, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(7) })
         add(top, metadata)
+        playerGuide = txt("", if (isTv) 14 else 12, WHITE).apply {
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            visibility = View.GONE
+        }
+        add(top, playerGuide!!, bottom = 4)
+        applyGuideText()
         overlayTop = top
         container.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
@@ -1486,7 +1910,7 @@ class MainActivity : AppCompatActivity() {
         val portrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT && !isTv
         val panel = col()
         panel.isClickable = true
-        panel.background = shape(0xF512192B.toInt(), 20)
+        panel.background = shape(PANEL, 20)
         panel.setPadding(dp(16), dp(14), dp(16), dp(12))
 
         val screenWidth = resources.displayMetrics.widthPixels
@@ -1557,7 +1981,7 @@ class MainActivity : AppCompatActivity() {
                     addView(details, LinearLayout.LayoutParams(0, -2, 1f))
                     addView(txt("", 11, GREEN, true), LinearLayout.LayoutParams(-2, -2))
                 }
-                itemView.background = if (active) shape(0xFF403B73.toInt(), 12, LAVENDER)
+                itemView.background = if (active) shape(PANEL2, 12, LAVENDER)
                     else shape(PANEL, 12)
                 val logo = itemView.getChildAt(0) as ImageView
                 val details = itemView.getChildAt(1) as LinearLayout
@@ -1663,6 +2087,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun releasePlayer() {
         savePosition(); retryTask?.let(handler::removeCallbacks); retryTask = null
+        playerGuideJob?.cancel(); playerGuideJob = null
+        guideMediaId = null; guideText = ""; guideCheckedAt = 0L; playerGuide = null; playerLogo = null
+        bufferingSince = 0L; stableSince = 0L
         handler.removeCallbacks(hideControlsTask)
         handler.removeCallbacks(progressTask)
         closeChannelPanel(false)
@@ -1711,13 +2138,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        foreground = false
+        bufferingSince = 0L; stableSince = 0L
         savePosition()
         handler.removeCallbacks(hideControlsTask)
         handler.removeCallbacks(progressTask)
+        if (inPictureMode()) handler.post(progressTask)
         if (!inPictureMode()) {
             wasPlayingBeforeStop = resumeAfterMulti || player?.playWhenReady == true
             resumeAfterMulti = false
             retryTask?.let(handler::removeCallbacks)
+            retryTask = null
             player?.pause()
         }
         super.onStop()
@@ -1725,6 +2156,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        foreground = true
         if (wasPlayingBeforeStop) player?.let {
             if (it.playerError != null || it.playbackState == Player.STATE_IDLE) {
                 if (playing?.kind == Kind.LIVE) it.seekToDefaultPosition()
