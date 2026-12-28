@@ -48,6 +48,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
@@ -66,6 +67,13 @@ private enum class Page(val label: String, val glyph: String) {
     HOME("Ana sayfa", "⌂"), LIVE("Canlı TV", "▣"), MOVIES("Filmler", "▶"),
     SERIES("Diziler", "▤"), FAVORITES("Favoriler", "★"), CONTINUE("Devam et", "▷"), RECENT("Son izlenen", "◷"),
     GUIDE("TV Rehberi", "▦"), PROFILES("Hesaplar", "▤"), SETTINGS("Ayarlar", "⚙")
+}
+
+private enum class LiveScope(val label: String, val shortLabel: String) {
+    ALL("Tüm kanallar", "Tümü"),
+    CATEGORY("Bu kategori", "Grup"),
+    FAVORITES("Favoriler", "Favori"),
+    RECENT("Son kanallar", "Son")
 }
 
 @UnstableApi
@@ -199,6 +207,7 @@ class MainActivity : AppCompatActivity() {
     private var playerTitle: TextView? = null
     private var playerFavorite: TextView? = null
     private var playerVideo: PlayerView? = null
+    private var zapScope = LiveScope.ALL
     private var zapNumbers: Map<String, Int> = emptyMap()
     private var zapChannels: List<Media> = emptyList()
         set(value) {
@@ -213,6 +222,7 @@ class MainActivity : AppCompatActivity() {
     private var playerFrame: FrameLayout? = null
     private var tapSurface: View? = null
     private var channelPanel: View? = null
+    private var channelSearchJob: Job? = null
     private var overlayTop: View? = null
     private var overlayBottom: View? = null
     private var primaryControl: View? = null
@@ -1493,7 +1503,7 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.4").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.5").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -1808,7 +1818,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.4", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.5", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -2712,7 +2722,16 @@ class MainActivity : AppCompatActivity() {
         if (savedFavorites.remove(media.id) == null) { savedFavorites[media.id] = media; toast("Favorilere eklendi") }
         else toast("Favorilerden çıkarıldı")
         saveItems("favorites", savedFavorites.values)
-        if (playing == null) render()
+        val current = playing
+        if (current == null) render()
+        else if (current.kind == Kind.LIVE) {
+            playerFavorite?.text = if (savedFavorites.containsKey(current.id)) "★" else "☆"
+            if (zapScope == LiveScope.FAVORITES) {
+                clearChannelNumber()
+                zapChannels = liveScopeItems(LiveScope.FAVORITES, allLiveChannels(current), current.category)
+                refreshPlayerInfo()
+            }
+        }
     }
 
     private fun setEpisodeWatched(media: Media, watched: Boolean) {
@@ -3001,32 +3020,74 @@ class MainActivity : AppCompatActivity() {
         else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    // Keep zapping inside the active category, even after leaving the channel grid.
+    // All scopes are built from the active provider catalog, not old URLs in history.
+    // The current stream can remain visible while the catalog is being loaded.
     private fun allLiveChannels(media: Media): List<Media> =
-        (cache[Kind.LIVE].orEmpty() + media)
-            .filter { it.kind == Kind.LIVE && it.url.isNotBlank() && canView(it) }
-            .distinctBy { it.id }
+        visibleMedia((cache[Kind.LIVE].orEmpty() + media)
+            .filter { it.kind == Kind.LIVE && it.url.isNotBlank() }
+            .distinctBy { it.id })
+
+    private fun liveScopeItems(scope: LiveScope, available: List<Media>, group: String): List<Media> =
+        when (scope) {
+            LiveScope.ALL -> available
+            LiveScope.CATEGORY -> available.filter { it.category == group }
+            LiveScope.FAVORITES -> {
+                val byId = available.associateBy { it.id }
+                savedFavorites.keys.mapNotNull { byId[it] }
+            }
+            LiveScope.RECENT -> {
+                val byId = available.associateBy { it.id }
+                // LinkedHashMap preserves newest-first history. Movies and stale
+                // saved streams cannot enter the live channel queue.
+                recent.keys.mapNotNull { byId[it] }
+            }
+        }
 
     private fun initialZapList(media: Media): List<Media> {
         val all = allLiveChannels(media)
-        if (page == Page.LIVE && category == "Tümü") return all
-        val group = all.filter { it.category == media.category }
-        return if (group.size > 1) group else all
+        val requested = when (page) {
+            Page.FAVORITES -> LiveScope.FAVORITES
+            Page.RECENT -> LiveScope.RECENT
+            Page.LIVE -> if (category == "Tümü") LiveScope.ALL else LiveScope.CATEGORY
+            else -> LiveScope.CATEGORY
+        }
+        val items = liveScopeItems(requested, all, media.category)
+        zapScope = if (items.none { it.id == media.id } ||
+            (requested == LiveScope.CATEGORY && items.size < 2)) LiveScope.ALL else requested
+        return if (zapScope == requested) items else all
+    }
+
+    private fun latestZapChannel(media: Media): Media? {
+        // If a catalog is loaded, use only its current URLs (except the stream
+        // already playing). Fall back to the session queue during initial loading.
+        val latest = liveIndex[media.id] ?: if (media.id == playing?.id ||
+            !cache.containsKey(Kind.LIVE)) media else return null
+        return latest.takeIf { it.kind == Kind.LIVE && it.url.isNotBlank() && canView(it) }
     }
 
     private fun zap(step: Int) {
         val current = playing ?: return
         if (current.kind != Kind.LIVE) return
         if (zapChannels.size < 2) {
-            val all = allLiveChannels(current)
-            if (all.size < 2) { toast("Değiştirilecek başka kanal yok."); return }
-            zapChannels = all
+            zapChannels = liveScopeItems(zapScope, allLiveChannels(current), current.category)
         }
-        val index = (zapNumbers[current.id] ?: 0) - 1
-        val next = if (index < 0) {
-            if (step > 0) 0 else zapChannels.lastIndex
-        } else (index + step + zapChannels.size) % zapChannels.size
-        switchLive(zapChannels[next])
+        val queue = zapChannels
+        if (queue.isNotEmpty()) {
+            val index = (zapNumbers[current.id] ?: if (step > 0) 0 else queue.size + 1) - 1
+            // Keep the chosen queue stable, including recent-channel order, until
+            // another scope is selected. Skip unavailable or newly locked entries.
+            for (offset in 1..queue.size) {
+                val candidateIndex = ((index.toLong() + step.toLong() * offset) % queue.size + queue.size)
+                    .toInt() % queue.size
+                val candidate = latestZapChannel(queue[candidateIndex]) ?: continue
+                if (candidate.id != current.id) {
+                    switchLive(candidate)
+                    return
+                }
+            }
+        }
+        toast("Bu listede değiştirilecek başka kanal yok.")
+        scheduleHide()
     }
 
     private fun rememberMedia(media: Media) {
@@ -3050,10 +3111,17 @@ class MainActivity : AppCompatActivity() {
         if (current.kind != Kind.LIVE) return
         val last = recent.values.asSequence()
             .filter { it.kind == Kind.LIVE && it.id != current.id }
-            .mapNotNull { liveIndex[it.id] ?: zapChannels.firstOrNull { channel -> channel.id == it.id } }
-            .firstOrNull { it.url.isNotBlank() && canView(it) }
+            .mapNotNull { saved ->
+                liveIndex[saved.id] ?: zapChannels.firstOrNull { it.id == saved.id }
+            }.mapNotNull(::latestZapChannel).firstOrNull()
         if (last == null) { toast("Henüz başka bir canlı kanal izlenmedi."); return }
-        if (!zapNumbers.containsKey(last.id)) zapChannels = initialZapList(last)
+        if (!zapNumbers.containsKey(last.id)) {
+            // The explicit "Son kanal" shortcut may leave the current scope.
+            val all = allLiveChannels(last)
+            val sameGroup = all.filter { it.category == last.category }
+            zapScope = if (sameGroup.size > 1) LiveScope.CATEGORY else LiveScope.ALL
+            zapChannels = if (zapScope == LiveScope.CATEGORY) sameGroup else all
+        }
         switchLive(last)
     }
 
@@ -3074,7 +3142,7 @@ class MainActivity : AppCompatActivity() {
         }
         numberEntry += digit.toString()
         val number = numberEntry.toIntOrNull() ?: 0
-        val candidate = zapChannels.getOrNull(number - 1)
+        val candidate = zapChannels.getOrNull(number - 1)?.let(::latestZapChannel)
         numberOverlay?.let {
             it.text = "Kanal $numberEntry" + if (candidate != null) "\n${candidate.title}" else ""
             it.visibility = View.VISIBLE
@@ -3089,8 +3157,8 @@ class MainActivity : AppCompatActivity() {
         clearChannelNumber()
         if (number == null || playing?.kind != Kind.LIVE || channelPanel != null ||
             !foreground || inPictureMode() || inPipTransition) return
-        val candidate = zapChannels.getOrNull(number - 1)
-        if (candidate != null && canView(candidate)) {
+        val candidate = zapChannels.getOrNull(number - 1)?.let(::latestZapChannel)
+        if (candidate != null) {
             if (candidate.id == playing?.id) showZapInfo() else switchLive(candidate)
         } else {
             toast("Bu listede $number numaralı kanal yok.")
@@ -3430,8 +3498,16 @@ class MainActivity : AppCompatActivity() {
         val media = playing ?: return
         val categoryLabel = if (media.kind == Kind.LIVE) {
             val number = zapNumbers[media.id] ?: 0
-            if (number > 0) "Kanal $number · ${media.category}" else media.category
-        } else media.category
+            val scopeName = when (zapScope) {
+                LiveScope.FAVORITES -> "Favoriler"
+                LiveScope.RECENT -> "Son kanallar"
+                LiveScope.CATEGORY -> media.category
+                LiveScope.ALL -> media.category
+            }
+            if (number > 0) "Kanal $number · $scopeName" else scopeName
+        } else media.episode?.let {
+            listOf(it.seriesTitle, it.label()).filter { part -> part.isNotBlank() }.joinToString(" • ")
+        }?.ifBlank { media.category } ?: media.category
         playerCategory?.let { if (it.text.toString() != categoryLabel) it.text = categoryLabel }
         val sameMedia = p.currentMediaItem?.mediaId == media.id
         val height = if (sameMedia && p.playbackState == Player.STATE_READY && p.playerError == null) p.videoSize.height else 0
@@ -3733,7 +3809,13 @@ class MainActivity : AppCompatActivity() {
             primaryControl = channels
             main.addView(channels, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(6) })
             weighted(main, playerButton("›", "Sonraki kanal") { zap(1) })
-            weighted(main, playerButton("↩ Son kanal", "Son izlenen kanala dön") { switchToLastChannel() }, 0)
+            val lastButton = playerButton("↩ Son kanal",
+                "Son izlenen kanala dön; uzun basınca son kanallar açılır") { switchToLastChannel() }
+            lastButton.setOnLongClickListener {
+                showChannelPicker(LiveScope.RECENT)
+                true
+            }
+            weighted(main, lastButton, 0)
             add(bottom, main, bottom = 8)
         } else {
             val time = txt("00:00", 12, MUTED)
@@ -3866,19 +3948,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     // Yayinin uzerinde acilan kanal paneli; Android'in gri secim penceresi kullanilmaz.
-    private fun showChannelPicker(all: Boolean = false) {
+    private fun showChannelPicker(preferredScope: LiveScope? = null) {
         val current = playing ?: return
-        if (current.kind != Kind.LIVE || channelPanel != null) return
+        if (current.kind != Kind.LIVE || channelPanel != null || player == null) return
         val frame = playerFrame ?: return
-        val available = allLiveChannels(current)
-        if (available.isEmpty()) { toast("Kanal listesi boş."); return }
-        val categoryItems = available.filter { it.category == current.category }.ifEmpty { available }
-        val allNumbers = available.withIndex().associate { it.value.id to (it.index + 1) }
-        val categoryNumbers = categoryItems.withIndex().associate { it.value.id to (it.index + 1) }
-        var showAll = all || zapChannels.isEmpty() || zapChannels.size == available.size
-        var baseItems = if (showAll) available else categoryItems
-        var visibleItems = baseItems
-        var panelNumbers = if (showAll) allNumbers else categoryNumbers
+        if (allLiveChannels(current).isEmpty()) { toast("Kanal listesi boş."); return }
+        val accountGeneration = generation
+        var selectedScope = preferredScope ?: zapScope
+        var baseItems: List<Media> = emptyList()
+        var visibleItems: List<Media> = emptyList()
+        var panelNumbers: Map<String, Int> = emptyMap()
 
         clearChannelNumber()
         hideControls()
@@ -3891,11 +3970,11 @@ class MainActivity : AppCompatActivity() {
         val panel = col()
         panel.isClickable = true
         panel.background = shape(PANEL, 20)
-        panel.setPadding(dp(16), dp(14), dp(16), dp(12))
+        panel.setPadding(dp(14), dp(12), dp(14), dp(10))
 
         val screenWidth = resources.displayMetrics.widthPixels
-        val panelWidth = if (portrait) -1 else minOf(dp(if (isTv) 450 else 370),
-            (screenWidth * 0.48f).toInt().coerceAtLeast(dp(220)))
+        val panelWidth = if (portrait) -1 else minOf(dp(if (isTv) 450 else 400),
+            (screenWidth * 0.53f).toInt().coerceAtLeast(dp(220)))
         val params = FrameLayout.LayoutParams(panelWidth, -1, Gravity.END or Gravity.TOP)
         params.setMargins(dp(if (portrait) 8 else 0), dp(8), dp(8), dp(8))
         layer.addView(panel, params)
@@ -3903,38 +3982,56 @@ class MainActivity : AppCompatActivity() {
         val head = row()
         val headText = col()
         add(headText, txt("Kanallar", if (isTv) 25 else 22, WHITE, true))
-        val count = txt("", 12, MUTED)
+        val count = txt("", 12, MUTED).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
         add(headText, count)
         head.addView(headText, LinearLayout.LayoutParams(0, -2, 1f))
-
         head.addView(playerButton("×", "Kanal panelini kapat") { closeChannelPanel() })
-        add(panel, head, bottom = 12)
+        add(panel, head, bottom = 8)
 
         val filter = row()
-        val categoryTab = button("Bu kategori", !showAll) {}
-        val allTab = button("Tümü", showAll) {}
-        weighted(filter, categoryTab)
-        weighted(filter, allTab, 0)
-        add(panel, filter, bottom = 9)
+        val tabs = linkedMapOf<LiveScope, TextView>()
+        LiveScope.entries.forEachIndexed { index, scope ->
+            val tab = button(scope.shortLabel, scope == selectedScope) {}.apply {
+                textSize = if (isTv) 14f else 12f
+                minHeight = dp(if (isTv) 46 else 40)
+                setPadding(dp(2), dp(4), dp(2), dp(4))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                contentDescription = scope.label
+            }
+            tabs[scope] = tab
+            weighted(filter, tab, if (index == LiveScope.entries.lastIndex) 0 else 4)
+        }
+        add(panel, filter, bottom = 6)
 
-        val search = EditText(this)
-        search.hint = "Kanal ara"
-        search.setSingleLine(true)
-        search.setTextColor(WHITE)
-        search.setHintTextColor(MUTED)
-        search.textSize = 14f
-        search.background = selector(PANEL2)
-        search.setPadding(dp(12), dp(8), dp(12), dp(8))
-        search.minHeight = dp(44)
-        add(panel, search, bottom = 9)
+        val searchRow = row()
+        val search = EditText(this).apply {
+            hint = "Kanal adı veya numarası"
+            setSingleLine(true)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setTextColor(WHITE); setHintTextColor(MUTED); textSize = 13f
+            background = selector(PANEL2)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            minHeight = dp(40)
+        }
+        searchRow.addView(search, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        searchRow.addView(button("×") { search.setText("") }.apply {
+            minWidth = dp(40); minHeight = dp(40)
+            setPadding(dp(5), dp(4), dp(5), dp(4))
+            contentDescription = "Kanal aramasını temizle"
+        })
+        add(panel, searchRow, bottom = 5)
+        val hint = txt(if (isTv) "OK tuşuna uzun bas: favori ekle/çıkar"
+            else "Kanala uzun bas: favori ekle/çıkar", 11, MUTED)
+        add(panel, hint, bottom = 6)
 
-        val list = ListView(this)
-        list.divider = null
-        list.dividerHeight = dp(5)
-        list.isFocusable = true
-        list.setSelector(shape(0x354F4C9A, 12, LAVENDER))
-        list.setDrawSelectorOnTop(true)
-
+        val list = ListView(this).apply {
+            divider = null; dividerHeight = dp(5)
+            isFocusable = true
+            setSelector(shape(0x354F4C9A, 12, LAVENDER))
+            setDrawSelectorOnTop(true)
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
         val itemsAdapter = object : BaseAdapter() {
             override fun getCount(): Int = visibleItems.size
             override fun getItem(position: Int): Media = visibleItems[position]
@@ -3942,83 +4039,199 @@ class MainActivity : AppCompatActivity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val item = getItem(position)
                 val active = item.id == playing?.id
+                val favorite = savedFavorites.containsKey(item.id)
                 val itemView = (convertView as? LinearLayout) ?: row().apply {
-                    setPadding(dp(9), dp(6), dp(9), dp(6))
-                    minimumHeight = dp(if (isTv) 66 else 60)
-                    val logo = ImageView(this@MainActivity)
-                    logo.scaleType = ImageView.ScaleType.FIT_CENTER
-                    logo.background = shape(PANEL2, 9)
-                    addView(logo, LinearLayout.LayoutParams(dp(58), dp(40)).apply { marginEnd = dp(10) })
+                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    minimumHeight = dp(if (isTv) 62 else 56)
+                    val logo = ImageView(this@MainActivity).apply {
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                        background = shape(PANEL2, 9)
+                    }
+                    addView(logo, LinearLayout.LayoutParams(dp(54), dp(38)).apply { marginEnd = dp(8) })
                     val details = col()
                     add(details, txt("", 14, WHITE, true).apply {
-                        maxLines = 2
-                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
                     })
                     add(details, txt("", 11, MUTED).apply {
-                        maxLines = 1
-                        ellipsize = android.text.TextUtils.TruncateAt.END
+                        maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
                     })
                     addView(details, LinearLayout.LayoutParams(0, -2, 1f))
-                    addView(txt("", 11, GREEN, true), LinearLayout.LayoutParams(-2, -2))
+                    addView(txt("", 13, LAVENDER, true), LinearLayout.LayoutParams(-2, -2)
+                        .apply { marginStart = dp(5) })
                 }
-                itemView.background = if (active) shape(PANEL2, 12, LAVENDER)
-                    else shape(PANEL, 12)
+                itemView.background = if (active) shape(PANEL2, 12, LAVENDER) else shape(PANEL, 12)
                 val logo = itemView.getChildAt(0) as ImageView
                 val details = itemView.getChildAt(1) as LinearLayout
-                (details.getChildAt(0) as TextView).text = "${panelNumbers[item.id] ?: position + 1}. ${item.title}"
+                val number = panelNumbers[item.id] ?: position + 1
+                (details.getChildAt(0) as TextView).text = "$number. ${item.title}"
                 (details.getChildAt(1) as TextView).text = item.category
-                (itemView.getChildAt(2) as TextView).text = if (active) "●" else ""
+                (itemView.getChildAt(2) as TextView).apply {
+                    text = (if (favorite) "★" else "") + (if (active) " ●" else "")
+                    setTextColor(if (active) GREEN else LAVENDER)
+                }
+                itemView.contentDescription = listOf("Kanal $number", item.title, item.category,
+                    if (favorite) "Favori" else "", if (active) "Şu an izleniyor" else "")
+                    .filter { it.isNotBlank() }.joinToString(", ")
                 loadImage(logo, item.image)
                 return itemView
             }
         }
-
         list.adapter = itemsAdapter
         panel.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        val empty = txt("", 14, MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            visibility = View.GONE
+        }
+        panel.addView(empty, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        fun refreshList(scrollToPlaying: Boolean = false) {
-            val term = search.text.toString().trim()
-            baseItems = if (showAll) available else categoryItems
-            panelNumbers = if (showAll) allNumbers else categoryNumbers
-            val number = term.toIntOrNull()
-            visibleItems = if (term.isBlank()) baseItems else baseItems.filter {
-                it.title.contains(term, true) || it.category.contains(term, true) ||
-                    (number != null && panelNumbers[it.id] == number)
+        fun refreshList(rebuild: Boolean = false, preferredId: String? = null,
+                        immediate: Boolean = false, focusList: Boolean = false) {
+            channelSearchJob?.cancel()
+            if (rebuild) {
+                val available = allLiveChannels(current)
+                val fresh = liveScopeItems(selectedScope, available, current.category)
+                baseItems = if (selectedScope == LiveScope.RECENT && zapScope == LiveScope.RECENT) {
+                    val byId = fresh.associateBy { it.id }
+                    val retained = zapChannels.mapNotNull { byId[it.id] }
+                    val ids = retained.mapTo(hashSetOf()) { it.id }
+                    retained + fresh.filter { it.id !in ids }
+                } else fresh
+                panelNumbers = baseItems.withIndex().associate { it.value.id to (it.index + 1) }
             }
-            count.text = "${visibleItems.size} kanal"
-            categoryTab.background = selector(if (showAll) PANEL else PURPLE)
-            allTab.background = selector(if (showAll) PURPLE else PANEL)
-            itemsAdapter.notifyDataSetChanged()
-            if (scrollToPlaying) {
-                val selected = visibleItems.indexOfFirst { it.id == current.id }
-                if (selected >= 0) list.setSelection(selected)
+            val term = search.text.toString().trim()
+            val snapshot = baseItems
+            val numbers = panelNumbers
+            val scope = selectedScope
+            val scopeLabel = if (scope == LiveScope.CATEGORY) current.category else scope.label
+            tabs.forEach { (key, tab) ->
+                tab.background = selector(if (key == scope) PURPLE else PANEL2, 9)
+                tab.isSelected = key == scope
+            }
+
+            fun present(result: List<Media>) {
+                if (channelPanel !== layer || generation != accountGeneration ||
+                    scope != selectedScope || search.text.toString().trim() != term) return
+                val previousPosition = list.selectedItemPosition
+                val wasFocused = list.hasFocus()
+                visibleItems = result
+                count.text = "${result.size} kanal • $scopeLabel"
+                itemsAdapter.notifyDataSetChanged()
+                list.isEnabled = true
+                if (result.isEmpty()) {
+                    if (wasFocused && isTv) tabs[scope]?.requestFocus()
+                    list.visibility = View.GONE
+                    empty.text = if (term.isNotBlank()) "Aramana uygun kanal yok."
+                    else when (scope) {
+                        LiveScope.FAVORITES -> "Favori canlı kanal yok. Tümü listesinden uzun basarak ekle."
+                        LiveScope.RECENT -> "Henüz kayıtlı son kanal yok."
+                        else -> "Bu listede kanal yok."
+                    }
+                    empty.visibility = View.VISIBLE
+                } else {
+                    empty.visibility = View.GONE
+                    list.visibility = View.VISIBLE
+                    val found = preferredId?.let { id -> result.indexOfFirst { it.id == id } } ?: -1
+                    if (preferredId != null || previousPosition < 0 || term.isNotBlank()) {
+                        val fallback = if (term.isNotBlank()) 0 else previousPosition.coerceIn(0, result.lastIndex)
+                        list.setSelection(if (found >= 0) found else fallback)
+                    }
+                    if (focusList && isTv) list.requestFocus()
+                }
+            }
+
+            if (term.isBlank()) {
+                present(snapshot)
+                return
+            }
+            count.text = "$scopeLabel • Aranıyor…"
+            list.isEnabled = false
+            channelSearchJob = lifecycleScope.launch {
+                try {
+                    if (!immediate) delay(160)
+                    val results = withContext(Dispatchers.Default) {
+                        val words = searchKey(term).split(' ').filter { it.isNotBlank() }
+                        val number = term.toIntOrNull()
+                        val found = ArrayList<Media>()
+                        snapshot.forEachIndexed { i, item ->
+                            if (i % 256 == 0) ensureActive()
+                            val normalized = searchKey(item.title + " " + item.category)
+                            if ((words.isNotEmpty() && words.all { normalized.contains(it) }) ||
+                                (number != null && numbers[item.id] == number)) found.add(item)
+                        }
+                        found
+                    }
+                    present(results)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (channelPanel === layer && generation == accountGeneration &&
+                        scope == selectedScope && search.text.toString().trim() == term) {
+                        present(emptyList())
+                        count.text = "Arama yapılamadı. Tekrar dene."
+                    }
+                }
             }
         }
 
-        categoryTab.setOnClickListener { showAll = false; refreshList(true) }
-        allTab.setOnClickListener { showAll = true; refreshList(true) }
+        tabs.forEach { (scope, tab) ->
+            tab.setOnClickListener {
+                selectedScope = scope
+                refreshList(rebuild = true, preferredId = current.id, immediate = true)
+            }
+        }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refreshList() }
             override fun afterTextChanged(s: Editable?) {}
         })
+        search.setOnEditorActionListener { view, action, _ ->
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                val keyboard = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                keyboard.hideSoftInputFromWindow(view.windowToken, 0)
+                refreshList(immediate = true, focusList = true)
+                true
+            } else false
+        }
         list.setOnItemClickListener { _, _, position, _ ->
-            val selected = visibleItems.getOrNull(position) ?: return@setOnItemClickListener
-            zapChannels = baseItems
+            if (!list.isEnabled || generation != accountGeneration || channelPanel !== layer) return@setOnItemClickListener
+            val selected = visibleItems.getOrNull(position)?.let(::latestZapChannel)
+            if (selected == null) {
+                toast("Bu kanal artık listede bulunmuyor.")
+                refreshList(rebuild = true, preferredId = current.id)
+                return@setOnItemClickListener
+            }
+            // Search narrows the visible rows, not the numbering or zap queue.
+            val latest = allLiveChannels(current).associateBy { it.id }
+            zapScope = selectedScope
+            zapChannels = baseItems.mapNotNull { latest[it.id] }
             closeChannelPanel()
             switchLive(selected)
             showControls()
+        }
+        list.setOnItemLongClickListener { _, _, position, _ ->
+            if (list.isEnabled && generation == accountGeneration && channelPanel === layer) {
+                visibleItems.getOrNull(position)?.let(::latestZapChannel)?.let { item ->
+                    toggleFavorite(item)
+                    refreshList(rebuild = true, preferredId = item.id, immediate = true)
+                }
+            }
+            true
         }
 
         channelPanel = layer
         tapSurface?.isFocusable = false
         tapSurface?.isClickable = false
         frame.addView(layer, FrameLayout.LayoutParams(-1, -1))
-        refreshList(true)
-        if (isTv) list.requestFocus()
+        refreshList(rebuild = true, preferredId = current.id, immediate = true)
+        if (isTv) {
+            if (visibleItems.isNotEmpty()) list.requestFocus() else tabs[selectedScope]?.requestFocus()
+        }
     }
 
     private fun closeChannelPanel(reveal: Boolean = true) {
+        channelSearchJob?.cancel()
+        channelSearchJob = null
         val panel = channelPanel ?: return
         val input = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
         input.hideSoftInputFromWindow(panel.windowToken, 0)
@@ -4099,6 +4312,7 @@ class MainActivity : AppCompatActivity() {
         player?.release(); player = null; playerStatus = null
         positionPlayable = false
         playerVideo = null; playerTitle = null; playerFavorite = null
+        zapScope = LiveScope.ALL
         zapChannels = emptyList()
     }
 
