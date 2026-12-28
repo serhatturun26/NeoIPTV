@@ -65,6 +65,10 @@ private enum class Page(val label: String, val glyph: String) {
 @UnstableApi
 class MainActivity : AppCompatActivity() {
     private val api = Catalog()
+    private var movieInfoDialog: Dialog? = null
+    private var movieInfoJob: Job? = null
+    private val movieInfoCache = linkedMapOf<String, Pair<Long, MovieInfo>>()
+
     private val settings by lazy { NeoSettings(this) }
     private val BG get() = settings.theme.bg
     private val PANEL get() = settings.theme.panel
@@ -490,7 +494,7 @@ class MainActivity : AppCompatActivity() {
                 (adapter?.getItem(position) as? Media)?.let {
                     when {
                         page == Page.GUIDE -> showEpg(it)
-                        it.kind == Kind.MOVIE || it.kind == Kind.SERIES -> cinemaDetails(it)
+                        it.kind in listOf(Kind.MOVIE, Kind.SERIES, Kind.EPISODE) -> cinemaDetails(it)
                         else -> openMedia(it)
                     }
                 }
@@ -579,6 +583,7 @@ class MainActivity : AppCompatActivity() {
     private fun fetch(kind: Kind, force: Boolean = false) {
         val selected = source ?: return
         if (!force && cache.containsKey(kind)) { render(); return }
+        if (force && kind != Kind.LIVE) movieInfoCache.clear()
         job?.cancel(); val token = ++generation
         busy = true; notice = ""; render()
         job = lifecycleScope.launch {
@@ -711,7 +716,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 3.1", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 3.2", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -807,43 +812,176 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun cinemaDetails(media: Media) {
-        val content = col().apply {
-            setPadding(dp(18), dp(12), dp(18), dp(12))
+        movieInfoDialog?.dismiss()
+        movieInfoJob?.cancel()
+
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        movieInfoDialog = dialog
+
+        val frame = col().apply {
+            background = shape(BG, 20, PANEL2)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
         }
-        val banner = row()
+        val header = row()
+        header.addView(txt(if (media.kind == Kind.SERIES) "Dizi bilgileri" else "İçerik bilgileri",
+            if (isTv) 22 else 19, WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(button("×") { dialog.dismiss() })
+        add(frame, header, bottom = 10)
+
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false
+            isFocusable = true
+        }
+        val content = col().apply { setPadding(0, 0, 0, dp(10)) }
+        scroll.addView(content)
+        frame.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        val banner = row().apply { gravity = Gravity.TOP }
         val cover = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = shape(PANEL2, 12)
             clipToOutline = true
+            contentDescription = "İçerik afişi"
         }
-        if (media.image.isNotBlank()) {
-            banner.addView(cover, LinearLayout.LayoutParams(dp(if (isTv) 124 else 90),
-                dp(if (isTv) 180 else 135)).apply { marginEnd = dp(14) })
-            loadImage(cover, media.image)
+        banner.addView(cover, LinearLayout.LayoutParams(dp(if (isTv) 148 else 104),
+            dp(if (isTv) 218 else 154)).apply { marginEnd = dp(14) })
+
+        val summary = col()
+        val title = txt("", if (isTv) 26 else 20, WHITE, true)
+        add(summary, title, bottom = 6)
+        val facts = txt("", if (isTv) 15 else 13, MUTED)
+        add(summary, facts, bottom = 10)
+        val imdb = txt("", if (isTv) 20 else 16, WHITE, true).apply {
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = shape(0xFF70531B.toInt(), 10)
         }
-        val info = col()
-        add(info, txt(media.title, if (isTv) 24 else 19, WHITE, true), bottom = 8)
-        add(info, txt(media.category, 13, LAVENDER), bottom = 5)
+        add(summary, imdb, bottom = 6)
+        val sourceRating = txt("", 12, MUTED).apply { visibility = View.GONE }
+        add(summary, sourceRating, bottom = 4)
+        val ratingNote = txt("", 12, MUTED)
+        add(summary, ratingNote)
+        banner.addView(summary, LinearLayout.LayoutParams(0, -2, 1f))
+        add(content, banner, bottom = 15)
+
+        val loading = row()
+        loading.addView(ProgressBar(this).apply { isIndeterminate = true },
+            LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(10) })
+        loading.addView(txt("Sağlayıcıdan bilgiler alınıyor…", 13, MUTED),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        add(content, loading, bottom = 12)
+
+        val details = col().apply {
+            background = shape(PANEL, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(14))
+        }
+        add(details, txt("Konu", 18, WHITE, true), bottom = 7)
+        val plot = txt("", if (isTv) 16 else 14, WHITE)
+        plot.setLineSpacing(dp(2).toFloat(), 1.1f)
+        add(details, plot, bottom = 12)
+        val credits = col()
+        add(details, credits)
+        val status = txt("", 12, MUTED)
+        add(details, status)
+        add(content, details, bottom = 10)
+
         val position = prefs.getLong("position:${media.id}", 0)
-        if (media.kind == Kind.MOVIE && position > 30000L)
-            add(info, txt("Son konum: ${playbackTime(position)}", 13, GREEN, true))
-        banner.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-        add(content, banner, bottom = 14)
-        if (media.detail.isNotBlank()) {
-            add(content, txt(media.detail.take(3000), 14, MUTED), bottom = 10)
+        if (media.kind != Kind.SERIES && position > 30000L) {
+            add(content, txt("Son izleme konumu: ${playbackTime(position)}", 13, GREEN, true))
         }
-        val scroll = ScrollView(this).apply { addView(content) }
-        val dialog = AlertDialog.Builder(this).setView(scroll)
-            .setNegativeButton("Kapat", null).create()
-        add(content, button(if (media.kind == Kind.SERIES) "Bölümleri aç" else "▶  İzle", true) {
+
+        val actions = row()
+        weighted(actions, button(
+            if (media.kind == Kind.SERIES) "Bölümler" else "▶ İzle", true
+        ) {
             dialog.dismiss()
             openMedia(media)
-        }, bottom = 8)
-        add(content, button(if (savedFavorites.containsKey(media.id)) "★ Favoriden çıkar" else "☆ Favorilere ekle") {
+        })
+        weighted(actions, button(
+            if (savedFavorites.containsKey(media.id)) "★ Favoriden çıkar" else "☆ Favori"
+        ) {
             dialog.dismiss()
             toggleFavorite(media)
-        })
+        }, 0)
+        add(frame, actions)
+
+        fun display(info: MovieInfo, pending: Boolean) {
+            title.text = info.title.ifBlank { media.title }
+            facts.text = listOf(info.year, info.duration, info.genre.ifBlank { media.category })
+                .filter { it.isNotBlank() }.joinToString("  •  ")
+            val score = info.imdbRating.toDoubleOrNull()
+            imdb.text = if (score != null) "IMDb  ${info.imdbRating}/10"
+                else if (pending) "IMDb  —" else "IMDb  • Bilgi yok"
+            ratingNote.text = if (score != null) "Sağlayıcının gönderdiği IMDb değeri"
+                else if (pending) "Puan bilgisi bekleniyor"
+                else "Sağlayıcı IMDb puanı bildirmedi."
+            sourceRating.visibility = if (info.providerRating.isBlank()) View.GONE else View.VISIBLE
+            sourceRating.text = "Sağlayıcı puanı: ${info.providerRating}"
+            plot.text = info.plot.take(5000).ifBlank {
+                if (pending) "Konu yükleniyor…" else "Sağlayıcı konu açıklaması göndermedi."
+            }
+            credits.removeAllViews()
+            fun credit(label: String, value: String) {
+                if (value.isBlank()) return
+                add(credits, txt(label, 13, LAVENDER, true), bottom = 3)
+                add(credits, txt(value.take(1200), 14, WHITE), bottom = 9)
+            }
+            credit("Yönetmen", info.director)
+            credit("Oyuncular", info.cast)
+            status.text = when {
+                pending -> ""
+                info.providerError -> "Ayrıntı isteği başarısız oldu. Listedeki mevcut bilgiler gösteriliyor."
+                else -> "Bilgi kaynağı: IPTV sağlayıcısı / M3U listesi"
+            }
+            status.visibility = if (status.text.isBlank()) View.GONE else View.VISIBLE
+            loading.visibility = if (pending) View.VISIBLE else View.GONE
+            if (info.poster.isNotBlank()) {
+                cover.visibility = View.VISIBLE
+                if (cover.tag != info.poster) loadImage(cover, info.poster)
+            } else cover.visibility = View.GONE
+        }
+
+        dialog.setContentView(frame)
+        dialog.setOnDismissListener {
+            if (movieInfoDialog === dialog) {
+                movieInfoJob?.cancel()
+                movieInfoJob = null
+                movieInfoDialog = null
+            }
+        }
         dialog.show()
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        val width = (resources.displayMetrics.widthPixels * (if (isTv) 0.78f else 0.94f)).toInt()
+        val height = (resources.displayMetrics.heightPixels * (if (isTv) 0.88f else 0.80f)).toInt()
+        dialog.window?.setLayout(width, height)
+        if (isTv) actions.getChildAt(0)?.requestFocus()
+
+        val cached = movieInfoCache[media.id]
+        if (cached != null && SystemClock.elapsedRealtime() - cached.first <
+            (if (cached.second.providerError) 30000L else 300000L)) {
+            display(cached.second, false)
+            return
+        }
+        val profile = source
+        val needsRequest = profile?.xtream == true && media.streamId.isNotBlank() &&
+            media.kind in listOf(Kind.MOVIE, Kind.SERIES)
+        display(MovieInfo.basic(media), needsRequest)
+        if (!needsRequest) return
+
+        movieInfoJob = lifecycleScope.launch {
+            try {
+                val info = withContext(Dispatchers.IO) { api.movieInfo(profile, media) }
+                if (movieInfoCache.size >= 120) {
+                    movieInfoCache.keys.firstOrNull()?.let { movieInfoCache.remove(it) }
+                }
+                movieInfoCache[media.id] = SystemClock.elapsedRealtime() to info
+                if (movieInfoDialog === dialog && dialog.isShowing) display(info, false)
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) {
+                if (movieInfoDialog === dialog && dialog.isShowing)
+                    display(MovieInfo.basic(media).copy(providerError = true), false)
+            }
+        }
     }
 
     private fun applyGuideText() {
@@ -1042,7 +1180,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun activate(profile: Source, preloaded: List<Media>? = null) {
         job?.cancel(); generation++
-        unlockedProfiles.clear(); guideCache.clear()
+        unlockedProfiles.clear(); guideCache.clear(); movieInfoCache.clear()
         source = profile; prefs.edit().putString("active", profile.id).apply()
         cache.clear()
         liveIndex = emptyMap()
@@ -1069,6 +1207,7 @@ class MainActivity : AppCompatActivity() {
                 settings.setLockedCategories(profile.id, emptySet())
                 unlockedProfiles.remove(profile.id)
                 guideCache.clear()
+                movieInfoCache.clear()
                 if (source?.id == profile.id) {
                     source = profiles.firstOrNull()
                     cache.clear(); liveIndex = emptyMap(); readSaved()
@@ -1108,14 +1247,13 @@ class MainActivity : AppCompatActivity() {
         val options = mutableListOf(if (media.kind == Kind.SERIES) "Bölümleri aç" else "Oynat",
             if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle")
         if (media.kind == Kind.LIVE) options.add("Yayın rehberi")
-        if (media.detail.isNotBlank()) options.add("İçerik bilgisi")
+        if (media.kind != Kind.LIVE) options.add("İçerik bilgisi")
         AlertDialog.Builder(this).setTitle(media.title).setItems(options.toTypedArray()) { _, index ->
             when (options[index]) {
                 "Oynat", "Bölümleri aç" -> openMedia(media)
                 "Favoriden çıkar", "Favorilere ekle" -> toggleFavorite(media)
                 "Yayın rehberi" -> showEpg(media)
-                "İçerik bilgisi" -> AlertDialog.Builder(this).setTitle(media.title)
-                    .setMessage(media.detail.take(3000)).setPositiveButton("Kapat", null).show()
+                "İçerik bilgisi" -> cinemaDetails(media)
             }
         }.show()
     }
@@ -2173,6 +2311,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        movieInfoJob?.cancel()
+        movieInfoDialog?.dismiss()
         job?.cancel()
         epgJob?.cancel()
         epgDialog?.dismiss()
