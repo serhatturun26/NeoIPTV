@@ -44,6 +44,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -58,7 +59,7 @@ private val GREEN = Color.rgb(83,213,169)
 
 private enum class Page(val label: String, val glyph: String) {
     HOME("Ana sayfa", "⌂"), LIVE("Canlı TV", "▣"), MOVIES("Filmler", "▶"),
-    SERIES("Diziler", "▤"), FAVORITES("Favoriler", "★"), RECENT("Son izlenen", "◷"),
+    SERIES("Diziler", "▤"), FAVORITES("Favoriler", "★"), CONTINUE("Devam et", "▷"), RECENT("Son izlenen", "◷"),
     GUIDE("TV Rehberi", "▦"), PROFILES("Hesaplar", "⚙"), SETTINGS("Ayarlar", "⚙")
 }
 
@@ -99,6 +100,13 @@ class MainActivity : AppCompatActivity() {
     private val cache = mutableMapOf<Kind, List<Media>>()
     private val savedFavorites = linkedMapOf<String, Media>()
     private val recent = linkedMapOf<String, Media>()
+    private val watchEntries = linkedMapOf<String, WatchEntry>()
+    private var catalogSearchJob: Job? = null
+    private var librarySort = LibrarySort.PROVIDER
+    private var libraryKind = LibraryKind.ALL
+    private var minimumImdb = 0.0
+    private var positionPlayable = false
+    private var lastPositionSave = 0L
     private var source: Source? = null
     private var page = Page.HOME
     private var series: Media? = null
@@ -138,6 +146,10 @@ class MainActivity : AppCompatActivity() {
             if (player == null || playing == null) return
             refreshPlayerInfo()
             monitorPlayback()
+            if (player?.isPlaying == true &&
+                SystemClock.elapsedRealtime() - lastPositionSave >= 30_000L) {
+                savePosition()
+            }
             val media = playing
             if (media?.kind == Kind.LIVE && SystemClock.elapsedRealtime() - guideCheckedAt > 120000L)
                 updateGuide(media)
@@ -229,6 +241,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun render() {
         if (playing != null || isFinishing || isDestroyed) return
+        catalogSearchJob?.cancel()
         catalogGrid = null; adapter = null; navSelected = null
         window.statusBarColor = BG
         window.navigationBarColor = BG
@@ -333,6 +346,37 @@ class MainActivity : AppCompatActivity() {
             add(inner, button("▶  Son kanal: ${last.title}", true) { openMedia(last) }
                 .apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, bottom = 12)
         }
+        val unfinished = watchEntries.values.filter { canView(it.media) }
+        if (unfinished.isNotEmpty()) {
+            val heading = row()
+            heading.addView(txt("İzlemeye devam et", 20, WHITE, true),
+                LinearLayout.LayoutParams(0, -2, 1f))
+            heading.addView(button("Tümü") { go(Page.CONTINUE) })
+            add(inner, heading, bottom = 8)
+            unfinished.take(3).forEach { entry ->
+                val tile = row().apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = selector(PANEL, 12)
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    isFocusable = true; isClickable = true
+                    setOnClickListener { resumeEntry(entry.media) }
+                    setOnLongClickListener { mediaOptions(entry.media); true }
+                }
+                val image = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+                tile.addView(image, LinearLayout.LayoutParams(dp(64), dp(85)).apply { marginEnd = dp(12) })
+                loadImage(image, entry.media.image)
+                val info = col()
+                add(info, txt(entry.media.title, 15, WHITE, true).apply { maxLines = 2 })
+                add(info, txt(entry.label(), 12, MUTED), bottom = 5)
+                entry.percent()?.let { progress ->
+                    add(info, watchBar().apply { this.progress = progress }, -1, dp(5))
+                }
+                tile.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                tile.addView(txt("▶", 20, LAVENDER, true))
+                add(inner, tile, bottom = 7)
+            }
+            gap(inner, 8)
+        }
         line(inner, "İçerik", 20); gap(inner)
         val destinations = listOf(
             Triple(Page.LIVE, "Canlı TV", PURPLE),
@@ -361,6 +405,7 @@ class MainActivity : AppCompatActivity() {
         weighted(tools, button("▦  TV Rehberi") { go(Page.GUIDE) })
         weighted(tools, button("⚙  Hesaplar") { go(Page.PROFILES) }, 0)
         add(inner, tools, bottom = 8)
+        add(inner, button("▷  İzlemeye devam et") { go(Page.CONTINUE) }, bottom = 8)
         add(inner, button("⚙  Uygulama ayarları") { go(Page.SETTINGS) }, bottom = 12)
         val categories = cache[Kind.LIVE].orEmpty().filter(::canView).map { it.category }.distinct().take(8)
         if (categories.isNotEmpty()) {
@@ -406,6 +451,7 @@ class MainActivity : AppCompatActivity() {
         launchLastChannel = false
         job?.cancel(); generation++; busy = false
         page = target; series = null; episodes = emptyList(); query = ""; category = "Tümü"; notice = ""
+        resetLibraryFilters()
         val kind = pageKind()
         if (kind != null && source != null && !cache.containsKey(kind)) fetch(kind)
         else render()
@@ -422,12 +468,73 @@ class MainActivity : AppCompatActivity() {
         series != null -> episodes
         page == Page.FAVORITES -> savedFavorites.values.toList()
         page == Page.RECENT -> recent.values.toList()
+        page == Page.CONTINUE -> watchEntries.values.map { it.media }
         else -> pageKind()?.let { cache[it] }.orEmpty()
     }).filter(::canView)
 
-    private fun filtered(): List<Media> = data().filter {
-        (category == "Tümü" || it.category == category) &&
-            (query.isBlank() || it.title.contains(query, true) || it.category.contains(query, true))
+    private fun resetLibraryFilters() {
+        librarySort = LibrarySort.PROVIDER
+        libraryKind = LibraryKind.ALL
+        minimumImdb = 0.0
+    }
+
+    private fun watchBar(): ProgressBar =
+        ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = android.content.res.ColorStateList.valueOf(PURPLE)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(PANEL2)
+        }
+
+    private fun pickCategory(snapshot: List<Media>, selected: (String) -> Unit) {
+        val counts = snapshot.groupingBy { it.category }.eachCount()
+        val names = listOf("Tümü") + counts.keys.filter { it != "Tümü" }.sortedBy { searchKey(it) }
+        var visible = names
+        val content = col().apply { setPadding(dp(16), dp(8), dp(16), dp(12)) }
+        val search = EditText(this).apply {
+            hint = "Kategori ara…"; setSingleLine(true)
+            setTextColor(WHITE); setHintTextColor(MUTED)
+            background = selector(PANEL)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        add(content, search, bottom = 8)
+        val list = ListView(this)
+        val rows = object : BaseAdapter() {
+            override fun getCount() = visible.size
+            override fun getItem(position: Int) = visible[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val name = getItem(position)
+                val total = if (name == "Tümü") snapshot.size else counts[name] ?: 0
+                return (convertView as? TextView ?: txt("", 15, WHITE, true)).apply {
+                    text = "$name  •  $total"
+                    setTextColor(if (name == category) LAVENDER else WHITE)
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    background = selector(PANEL, 8)
+                }
+            }
+        }
+        list.adapter = rows
+        add(content, list, -1, (resources.displayMetrics.heightPixels * 0.45f).toInt())
+        val dialog = AlertDialog.Builder(this).setTitle("Kategori seç")
+            .setView(content).setNegativeButton("Kapat", null).create()
+        list.setOnItemClickListener { _, _, position, _ ->
+            val picked = visible.getOrNull(position) ?: return@setOnItemClickListener
+            dialog.dismiss(); selected(picked)
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val key = searchKey(s.toString())
+                visible = names.filter { searchKey(it).contains(key) }
+                rows.notifyDataSetChanged()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        dialog.show()
+        if (isTv) {
+            list.requestFocus()
+            list.setSelection(visible.indexOf(category).coerceAtLeast(0))
+        }
     }
 
     private fun catalogPage() {
@@ -449,8 +556,10 @@ class MainActivity : AppCompatActivity() {
             add(body, txt("İçerik yükleniyor…", 15, MUTED))
             return
         }
-        if (data().isEmpty()) {
-            add(body, txt(if (page == Page.SERIES && !source!!.xtream) "Bu M3U listesinde dizi bölümü olarak tanınan yayın yok. Sezon grupları için Xtream kullan."
+        val snapshot = data()
+        if (snapshot.isEmpty()) {
+            add(body, txt(if (page == Page.CONTINUE) "Yarım kalan film ve dizi bölümlerin burada görünecek."
+                else if (page == Page.SERIES && !source!!.xtream) "Bu M3U listesinde dizi bölümü olarak tanınan yayın yok. Sezon grupları için Xtream kullan."
                 else notice.ifBlank { "Bu bölümde gösterilecek içerik yok." }, 15, MUTED), bottom = 12)
             if (pageKind() != null && series == null) add(body, button("Tekrar yükle") { fetch(pageKind()!!, true) })
             return
@@ -466,18 +575,47 @@ class MainActivity : AppCompatActivity() {
         }
         filterRow.addView(search, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) })
         val categoryButton = button(if (category == "Tümü") "Kategori ▾" else category) {
-            val all = listOf("Tümü") + data().map { it.category }.distinct().sorted()
-            AlertDialog.Builder(this).setTitle("Kategori seç").setItems(all.toTypedArray()) { _, i ->
-                category = all[i]; render()
+            pickCategory(snapshot) { chosen ->
+                category = chosen; render()
                 if (isTv) catalogGrid?.requestFocus()
-            }.show()
+            }
         }.apply {
             maxWidth = dp(if (isTv) 260 else 130); maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
         filterRow.addView(categoryButton)
-        add(body, filterRow, bottom = 9)
-        val count = txt("", 12, MUTED)
+        add(body, filterRow, bottom = 7)
+        val filters = row()
+        val hasVod = snapshot.any { it.kind != Kind.LIVE }
+        val sortOptions = if (hasVod) LibrarySort.entries else
+            listOf(LibrarySort.PROVIDER, LibrarySort.NAME_ASC, LibrarySort.NAME_DESC)
+        weighted(filters, button("↕  " + librarySort.label) {
+            AlertDialog.Builder(this).setTitle("Sıralama")
+                .setSingleChoiceItems(sortOptions.map { it.label }.toTypedArray(),
+                    sortOptions.indexOf(librarySort)) { dialog, i ->
+                    librarySort = sortOptions[i]; dialog.dismiss(); render()
+                }.setNegativeButton("Kapat", null).show()
+        }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        if (hasVod) weighted(filters, button(if (minimumImdb > 0) "IMDb ≥ ${minimumImdb.toInt()}" else "IMDb ▾") {
+            val scores = listOf(0.0, 5.0, 6.0, 7.0, 8.0, 9.0)
+            val labels = scores.map { if (it == 0.0) "Tüm puanlar" else "${it.toInt()} ve üzeri" }
+            AlertDialog.Builder(this).setTitle("Sağlayıcının IMDb puanı")
+                .setSingleChoiceItems(labels.toTypedArray(), scores.indexOf(minimumImdb)) { dialog, i ->
+                    minimumImdb = scores[i]; dialog.dismiss(); render()
+                }.setNegativeButton("Kapat", null).show()
+        }, 0)
+        add(body, filters, bottom = 6)
+        if (page in listOf(Page.FAVORITES, Page.RECENT, Page.CONTINUE)) {
+            val types = LibraryKind.entries.filter { page != Page.CONTINUE || it != LibraryKind.LIVE }
+            val typeRow = row()
+            types.forEach { type ->
+                weighted(typeRow, button(type.label, type == libraryKind) {
+                    libraryKind = type; minimumImdb = 0.0; render()
+                }.apply { maxLines = 1 })
+            }
+            add(body, typeRow, bottom = 6)
+        }
+        val count = txt("İçerikler hazırlanıyor…", 12, MUTED)
         add(body, count, bottom = 6)
         val grid = GridView(this).apply {
             numColumns = GridView.AUTO_FIT
@@ -494,6 +632,7 @@ class MainActivity : AppCompatActivity() {
                 (adapter?.getItem(position) as? Media)?.let {
                     when {
                         page == Page.GUIDE -> showEpg(it)
+                        page == Page.CONTINUE -> resumeEntry(it)
                         it.kind in listOf(Kind.MOVIE, Kind.SERIES, Kind.EPISODE) -> cinemaDetails(it)
                         else -> openMedia(it)
                     }
@@ -508,16 +647,38 @@ class MainActivity : AppCompatActivity() {
         adapter = items
         grid.adapter = items
         body.addView(grid, LinearLayout.LayoutParams(-1, 0, 1f))
-        fun refresh() {
-            items.replace(filtered())
-            count.text = "${items.count} içerik"
+        var index: LibraryIndex? = null
+        val details = movieInfoCache.mapValues { it.value.second }
+        fun refresh(immediate: Boolean = false) {
+            catalogSearchJob?.cancel()
+            val q = query
+            val cat = category
+            val sort = librarySort
+            val kind = libraryKind
+            val rating = minimumImdb
+            count.text = "Aranıyor…"
+            catalogSearchJob = lifecycleScope.launch {
+                if (!immediate) delay(220)
+                val ready = index ?: withContext(Dispatchers.Default) {
+                    LibraryIndex.build(snapshot, details)
+                }.also { index = it }
+                val result = withContext(Dispatchers.Default) {
+                    ready.search(q, cat, sort, kind, rating)
+                }
+                if (adapter !== items || playing != null) return@launch
+                items.replace(result)
+                count.text = if (result.isEmpty()) {
+                    if (rating > 0) "Bu aralıkta sağlayıcı IMDb puanı bulunan içerik yok."
+                    else "Sonuç bulunamadı"
+                } else "${result.size} / ${snapshot.size} içerik"
+            }
         }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { query = s.toString(); refresh() }
             override fun afterTextChanged(s: Editable?) {}
         })
-        refresh()
+        refresh(true)
     }
 
     private inner class MediaAdapter : BaseAdapter() {
@@ -539,6 +700,7 @@ class MainActivity : AppCompatActivity() {
                 addView(art, LinearLayout.LayoutParams(-1, dp(if (isTv) 82 else 74)))
                 addView(txt("", 14, WHITE, true).apply { maxLines = 2; minLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END })
                 addView(txt("", 11, MUTED).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+                addView(watchBar(), LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(4) })
             }
             val art = card.getChildAt(0) as FrameLayout
             val image = art.getChildAt(1) as ImageView
@@ -546,7 +708,17 @@ class MainActivity : AppCompatActivity() {
             art.layoutParams = LinearLayout.LayoutParams(-1, dp(if (isPoster) { if (isTv) 202 else 190 } else { if (isTv) 88 else 74 }))
             image.scaleType = if (isPoster) ImageView.ScaleType.CENTER_CROP else ImageView.ScaleType.FIT_CENTER
             (card.getChildAt(1) as TextView).text = (if (savedFavorites.containsKey(media.id)) "★ " else "") + media.title
-            (card.getChildAt(2) as TextView).text = media.category
+            val info = movieInfoCache[media.id]?.second ?: media.metadata
+            val entry = watchEntries[media.id]
+            val score = info?.imdbRating?.takeIf { it.isNotBlank() }?.let { "IMDb $it" }
+            val year = info?.year?.takeIf { it.isNotBlank() }
+                ?: MovieInfo.titleYear(media.title).takeIf { it.isNotBlank() }
+            (card.getChildAt(2) as TextView).text = entry?.label()
+                ?: listOfNotNull(if (isPoster) year else null, score, media.category).joinToString(" • ")
+            val bar = card.getChildAt(3) as ProgressBar
+            val percent = entry?.percent()
+            bar.visibility = if (percent != null) View.VISIBLE else if (isPoster) View.INVISIBLE else View.GONE
+            bar.progress = percent ?: 0
             loadImage(image, media.image)
             return card
         }
@@ -1204,6 +1376,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 vault.remove("favorites:${profile.id}"); vault.remove("recent:${profile.id}")
                 vault.remove("pin:${profile.id}")
+                vault.remove("continue:${profile.id}")
                 settings.setLockedCategories(profile.id, emptySet())
                 unlockedProfiles.remove(profile.id)
                 guideCache.clear()
@@ -1218,7 +1391,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun readSaved() {
-        savedFavorites.clear(); recent.clear()
+        savedFavorites.clear(); recent.clear(); watchEntries.clear()
         val s = source ?: return
         fun read(name: String, target: MutableMap<String, Media>) {
             runCatching {
@@ -1227,6 +1400,49 @@ class MainActivity : AppCompatActivity() {
             }
         }
         read("favorites", savedFavorites); read("recent", recent)
+        val saved = runCatching { vault.get("continue:${s.id}") }.getOrNull()
+        if (saved != null) {
+            runCatching {
+                val array = JSONArray(saved)
+                val entries = (0 until array.length()).mapNotNull { i ->
+                    runCatching { WatchEntry.from(array.getJSONObject(i)) }.getOrNull()
+                }.filter { it.resumable() }.sortedByDescending { it.updated }.take(80)
+                entries.forEach { watchEntries[it.media.id] = it }
+            }
+        } else {
+            // Preserve resumable positions from previous NeoIPTV versions.
+            recent.values.forEachIndexed { i, media ->
+                val entry = WatchEntry(media, prefs.getLong("position:${media.id}", 0L),
+                    0L, System.currentTimeMillis() - i)
+                if (entry.resumable()) watchEntries[media.id] = entry
+            }
+            saveWatchEntries()
+        }
+    }
+
+    private fun saveWatchEntries() {
+        val profile = source ?: return
+        runCatching {
+            vault.put("continue:${profile.id}", JSONArray().apply {
+                watchEntries.values.forEach { put(it.json()) }
+            }.toString())
+        }
+    }
+
+    private fun resumeEntry(media: Media) {
+        if (!canView(media)) { toast("Bu kategori kilitli."); return }
+        val entry = watchEntries[media.id]
+        if (entry == null || !entry.resumable() || media.url.isBlank()) {
+            openMedia(media); return
+        }
+        startPlayer(media, entry.position)
+    }
+
+    private fun removeWatchEntry(media: Media) {
+        watchEntries.remove(media.id)
+        prefs.edit().remove("position:${media.id}").apply()
+        saveWatchEntries()
+        if (playing == null) render()
     }
 
     private fun saveItems(name: String, items: Collection<Media>) {
@@ -1248,12 +1464,14 @@ class MainActivity : AppCompatActivity() {
             if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle")
         if (media.kind == Kind.LIVE) options.add("Yayın rehberi")
         if (media.kind != Kind.LIVE) options.add("İçerik bilgisi")
+        if (watchEntries.containsKey(media.id)) options.add("Devam listesinden kaldır")
         AlertDialog.Builder(this).setTitle(media.title).setItems(options.toTypedArray()) { _, index ->
             when (options[index]) {
                 "Oynat", "Bölümleri aç" -> openMedia(media)
                 "Favoriden çıkar", "Favorilere ekle" -> toggleFavorite(media)
                 "Yayın rehberi" -> showEpg(media)
                 "İçerik bilgisi" -> cinemaDetails(media)
+                "Devam listesinden kaldır" -> removeWatchEntry(media)
             }
         }.show()
     }
@@ -1264,7 +1482,7 @@ class MainActivity : AppCompatActivity() {
             val profile = source ?: return
             job?.cancel(); val token = ++generation
             page = Page.SERIES; series = media; episodes = emptyList()
-            category = "Tümü"; query = ""; notice = ""; busy = true; render()
+            category = "Tümü"; query = ""; notice = ""; busy = true; resetLibraryFilters(); render()
             job = lifecycleScope.launch {
                 try {
                     val list = withContext(Dispatchers.IO) { api.episodes(profile, media) }
@@ -1276,7 +1494,7 @@ class MainActivity : AppCompatActivity() {
         } else if (media.url.isNotBlank()) {
             if (media.kind != Kind.LIVE) {
                 val pos = prefs.getLong("position:${media.id}", 0)
-                if (pos > 30000) {
+                if (pos >= 30_000L) {
                     AlertDialog.Builder(this).setTitle(media.title)
                         .setItems(arrayOf("Kaldığın yerden devam et", "Baştan izle")) { _, i -> startPlayer(media, if (i == 0) pos else 0) }.show()
                     return
@@ -1557,6 +1775,8 @@ class MainActivity : AppCompatActivity() {
         retryTask = null
         retryCount = 0
         bufferingSince = 0L; stableSince = 0L
+        positionPlayable = false
+        lastPositionSave = SystemClock.elapsedRealtime()
         playing = media
         updatePlaybackLabels(media)
         updateGuide(media)
@@ -1583,6 +1803,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startPlayer(media: Media, position: Long) {
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
+        catalogSearchJob?.cancel()
         releasePlayer()
         controlsHidden = false
         pictureMode = settings.pictureMode
@@ -1600,6 +1821,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPlaybackStateChanged(state: Int) {
                 val current = playing ?: return
                 if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
+                if (state == Player.STATE_READY) positionPlayable = true
                 playerStatus?.text = when (state) {
                     Player.STATE_BUFFERING -> if (retryCount > 0)
                         "Yeniden bağlanıyor • $retryCount/3" else "Bağlanıyor…"
@@ -1614,6 +1836,7 @@ class MainActivity : AppCompatActivity() {
                 if (state == Player.STATE_ENDED) {
                     showControls()
                     if (current.kind == Kind.LIVE) scheduleRetry(exo, current, "Yayın sona erdi")
+                    else savePosition()
                 } else scheduleHide()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -2216,11 +2439,21 @@ class MainActivity : AppCompatActivity() {
     private fun savePosition() {
         val media = playing ?: return
         val p = player ?: return
-        if (media.kind != Kind.LIVE && p.currentPosition >= 0) {
-            val duration = p.duration
-            val value = if (duration > 0 && duration - p.currentPosition < 30000) 0 else p.currentPosition
-            prefs.edit().putLong("position:${media.id}", value).apply()
-        }
+        if (!positionPlayable || p.currentMediaItem?.mediaId != media.id ||
+            media.kind !in listOf(Kind.MOVIE, Kind.EPISODE)) return
+        lastPositionSave = SystemClock.elapsedRealtime()
+        val duration = p.duration.takeIf { it > 0 } ?: 0L
+        val entry = WatchEntry(media, p.currentPosition.coerceAtLeast(0L),
+            duration, System.currentTimeMillis())
+        val resumable = p.playbackState != Player.STATE_ENDED && entry.resumable()
+        prefs.edit().putLong("position:${media.id}", if (resumable) entry.position else 0L).apply()
+        if (resumable) {
+            val previous = watchEntries.values.filter { it.media.id != media.id }.take(79)
+            watchEntries.clear()
+            watchEntries[media.id] = entry
+            previous.forEach { watchEntries[it.media.id] = it }
+            saveWatchEntries()
+        } else if (watchEntries.remove(media.id) != null) saveWatchEntries()
     }
 
     private fun releasePlayer() {
@@ -2239,6 +2472,7 @@ class MainActivity : AppCompatActivity() {
         consumedRevealKey = -1
         playerVideo?.player = null
         player?.release(); player = null; playerStatus = null
+        positionPlayable = false
         playerVideo = null; playerTitle = null; playerFavorite = null
         zapChannels = emptyList()
     }
@@ -2311,6 +2545,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        catalogSearchJob?.cancel()
         movieInfoJob?.cancel()
         movieInfoDialog?.dismiss()
         job?.cancel()
