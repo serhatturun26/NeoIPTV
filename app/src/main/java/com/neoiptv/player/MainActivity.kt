@@ -1236,7 +1236,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 3.8", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 3.9", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -1677,7 +1677,7 @@ class MainActivity : AppCompatActivity() {
         val qrSize = minOf(dp(320), maxQr)
         add(content, hint, bottom = 10)
         content.addView(image, LinearLayout.LayoutParams(qrSize, qrSize))
-        add(content, txt("Telefonda NEO IPTV → TV’ye gönder bölümünü aç. İki cihaz aynı yerel ağda olmalı.", 14, MUTED)
+        add(content, txt("Telefonun normal kamerasıyla okut ve tarayıcıda hesabını gir. İstersen NEO IPTV → TV’ye gönder ile de okutabilirsin. Aynı yerel ağda olun.", 14, MUTED)
             .apply { gravity = Gravity.CENTER }, bottom = 6)
         val timer = txt("", 14, LAVENDER, true).apply { gravity = Gravity.CENTER }
         add(content, timer)
@@ -1709,7 +1709,7 @@ class MainActivity : AppCompatActivity() {
                 if (!dialog.isShowing) return@launch
                 image.setImageBitmap(bitmap)
                 image.visibility = View.VISIBLE
-                hint.text = "QR kodu telefonunla okut"
+                hint.text = "Telefonunun kamerasıyla okut"
                 val deadline = SystemClock.elapsedRealtime() + TvPairing.SESSION_SECONDS * 1000L
                 countdown = launch {
                     while (dialog.isShowing) {
