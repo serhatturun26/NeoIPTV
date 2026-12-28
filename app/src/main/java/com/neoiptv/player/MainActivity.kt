@@ -167,6 +167,15 @@ class MainActivity : AppCompatActivity() {
     private var homeHeroIndex = 0
     private var homeHeroTask: Runnable? = null
     private var homeLoadJob: Job? = null
+    private var homeOrderJob: Job? = null
+    private data class ReadyReleaseOrder(
+        val snapshot: List<Media>, val revision: Long, val year: Int, val items: List<Media>
+    )
+    private data class PendingReleaseOrder(
+        val snapshot: List<Media>, val revision: Long, val year: Int, val task: Deferred<List<Media>>
+    )
+    private val releaseOrders = mutableMapOf<Kind, ReadyReleaseOrder>()
+    private val pendingReleaseOrders = mutableMapOf<Kind, PendingReleaseOrder>()
     private var homeScroll: ScrollView? = null
     private var renderedPage: Page? = null
     private var renderedGeneration = -1L
@@ -476,6 +485,7 @@ class MainActivity : AppCompatActivity() {
         val oldY = if (sameHome) homeScroll?.scrollY ?: 0 else 0
         val focusKey = if (sameHome && isTv) (currentFocus?.tag as? String)?.takeIf { it.startsWith("focus:") } else null
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
+        homeOrderJob?.cancel(); homeOrderJob = null
         homeScroll = null
         catalogSearchJob?.cancel()
         syncVisibleStatus()
@@ -609,9 +619,27 @@ class MainActivity : AppCompatActivity() {
 
         // Only real items from the active account. Avoid unsolicited adult
         // promotion on the dashboard; the library itself remains unchanged.
-        val movies = dashboardItems(cache[Kind.MOVIE].orEmpty(), 14)
-        val shows = dashboardItems(cache[Kind.SERIES].orEmpty(), 14)
+        val year = currentReleaseYear()
+        val movieSnapshot = cache[Kind.MOVIE]
+        val seriesSnapshot = cache[Kind.SERIES]
+        val movieOrder = movieSnapshot?.let { readyReleaseOrder(Kind.MOVIE, it, year) }
+        val seriesOrder = seriesSnapshot?.let { readyReleaseOrder(Kind.SERIES, it, year) }
+        val movies = homeLatestItems(movieOrder.orEmpty(), year, 14)
+        val shows = homeLatestItems(seriesOrder.orEmpty(), year, 14)
         val live = dashboardItems(cache[Kind.LIVE].orEmpty(), 14)
+        val profileRow = row().apply {
+            setPadding(dp(2), dp(3), dp(2), dp(6))
+        }
+        val accountLabel = col()
+        add(accountLabel, txt(profile.name, if (isTv) 18 else 16, WHITE, true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        add(accountLabel, txt(if (profile.xtream) "Xtream hesabı" else "M3U hesabı", 11, MUTED))
+        profileRow.addView(accountLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        profileRow.addView(button("Hesaplar") { go(Page.PROFILES) }.apply {
+            tag = "focus:home:account"; minHeight = dp(36)
+        })
+        add(inner, profileRow, bottom = 6)
         val featured = (movies.filter { artwork(it).toHttpUrlOrNull() != null }.take(3) +
             shows.filter { artwork(it).toHttpUrlOrNull() != null }.take(3)).distinctBy { it.id }
         val heroItems = featured.ifEmpty {
@@ -633,28 +661,78 @@ class MainActivity : AppCompatActivity() {
         }
 
         val unfinished = dashboardItems(watchEntries.values.map { it.media }, 12)
-        if (unfinished.isNotEmpty()) shelf(inner, "İzlemeye devam et", Page.CONTINUE, unfinished, true)
         val recentChannel = lastLive()?.takeIf { homeSuitable(it) }
+        val firstUnfinished = unfinished.firstOrNull()
+        val quick = listOf(
+            homeQuickCard(Page.LIVE, if (recentChannel == null) "Canlı TV" else "Son kanal",
+                recentChannel?.title ?: "Kanalları aç") {
+                if (recentChannel != null) openMedia(recentChannel) else go(Page.LIVE)
+            },
+            homeQuickCard(Page.CONTINUE, "Devam et", firstUnfinished?.title ?: "Yarım kalanlar") {
+                if (firstUnfinished != null) resumeEntry(firstUnfinished) else go(Page.CONTINUE)
+            },
+            homeQuickCard(Page.FAVORITES, "Listem", "Favorilerim") { go(Page.FAVORITES) },
+            homeQuickCard(Page.GUIDE, "TV rehberi", "Program akışı") { go(Page.GUIDE) }
+        )
+        // Four cards on a wide TV/tablet; two columns on a handheld screen.
+        val columns = if (resources.configuration.screenWidthDp >= (if (isTv) 950 else 650)) 4 else 2
+        quick.chunked(columns).forEach { cards ->
+            val strip = row()
+            cards.forEachIndexed { index, card -> weighted(strip, card, if (index == cards.lastIndex) 0 else 8) }
+            add(inner, strip, bottom = 8)
+        }
+        if (unfinished.isNotEmpty()) shelf(inner, "İzlemeye devam et", Page.CONTINUE, unfinished, true)
+        val knownMovies = movies.any { providerRelease(it, movieInfoCache[it.id]?.second).year != null }
+        val knownShows = shows.any { providerRelease(it, movieInfoCache[it.id]?.second).year != null }
+        shelf(inner, if (knownMovies || movieOrder == null) "En yeni filmler" else "Filmler",
+            Page.MOVIES, movies, newest = true, sorting = movieSnapshot != null && movieOrder == null)
+        shelf(inner, if (knownShows || seriesOrder == null) "En yeni diziler" else "Diziler",
+            Page.SERIES, shows, newest = true, sorting = seriesSnapshot != null && seriesOrder == null)
         val channelItems = (listOfNotNull(recentChannel) + live).distinctBy { it.id }.take(12)
         shelf(inner, "Canlı TV", Page.LIVE, channelItems)
-        shelf(inner, "Filmleri keşfet", Page.MOVIES, movies)
-        shelf(inner, "Dizileri keşfet", Page.SERIES, shows)
         val favorites = dashboardItems(savedFavorites.values.toList(), 12)
         if (favorites.isNotEmpty()) shelf(inner, "Listem", Page.FAVORITES, favorites)
         val viewed = dashboardItems(recent.values.toList(), 12)
         if (viewed.isNotEmpty()) shelf(inner, "Son izlenenler", Page.RECENT, viewed)
-        val shortcuts = row()
-        weighted(shortcuts, button("TV Rehberi") { go(Page.GUIDE) }.apply { tag = "focus:home:guide" })
-        weighted(shortcuts, button("Listem") { go(Page.FAVORITES) }.apply { tag = "focus:home:favorites" }, 0)
-        add(inner, shortcuts, bottom = 8)
         val accountTools = row()
         weighted(accountTools, button(if (isTv) "QR ile hesap ekle" else "TV’ye gönder") {
             if (isTv) showTvPairing() else scanTvQr()
         }.apply { tag = "focus:home:qr" })
         weighted(accountTools, button("Hesaplar") { go(Page.PROFILES) }.apply { tag = "focus:home:accounts" }, 0)
         add(inner, accountTools, bottom = 10)
+        prepareHomeReleaseOrders(year)
         scheduleDashboardLoads()
     }
+
+    private fun homeQuickCard(destination: Page, title: String, subtitle: String, action: () -> Unit): View {
+        val card = row().apply {
+            background = selector(PANEL, 13)
+            setPadding(dp(10), dp(10), dp(9), dp(10))
+            minimumHeight = dp(if (isTv) 66 else 62)
+            isFocusable = true; isClickable = true
+            tag = "focus:home:quick:$destination"
+            contentDescription = "$title, $subtitle"
+            setOnClickListener { action() }
+        }
+        val icon = FrameLayout(this).apply { background = shape(PANEL2, 10) }
+        icon.addView(DashboardIcon(destination, LAVENDER), FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
+        card.addView(icon, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(9) })
+        val content = col()
+        add(content, txt(title, if (isTv) 16 else 14, WHITE, true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }, bottom = 2)
+        add(content, txt(subtitle, 11, MUTED).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        card.addView(content, LinearLayout.LayoutParams(0, -2, 1f))
+        return card
+    }
+
+    private fun homeLatestItems(items: List<Media>, year: Int, limit: Int): List<Media> =
+        items.asSequence().filter { media ->
+            val actual = providerRelease(media, movieInfoCache[media.id]?.second).year
+            actual == null || actual <= year
+        }.filter(::homeSuitable).distinctBy { it.id }.take(limit).toList()
 
     private val hiddenPreviewWords = Regex("(^| )(adult|xxx|porno|porn|erotik|erotic|yetişkin|yetiskin|18 plus|18plus|18)( |$)")
     private fun homeSuitable(media: Media): Boolean {
@@ -686,7 +764,7 @@ class MainActivity : AppCompatActivity() {
         val widthDp = resources.configuration.screenWidthDp
         val heightDp = resources.configuration.screenHeightDp
         val tileHeight = if (isTv) (heightDp * .48f).toInt().coerceIn(190, 350)
-            else if (widthDp > heightDp) 240 else (widthDp * .78f).toInt().coerceIn(245, 360)
+            else if (widthDp > heightDp) 220 else (widthDp * .72f).toInt().coerceIn(225, 320)
         val panel = FrameLayout(this).apply {
             minimumHeight = dp(tileHeight)
             layoutParams = LinearLayout.LayoutParams(-1, dp(tileHeight))
@@ -719,18 +797,24 @@ class MainActivity : AppCompatActivity() {
         var index = homeHeroIndex.coerceIn(0, items.lastIndex)
         val actions = row()
         val play = heroButton("▶ İzle") { openMedia(items[index]) }.apply { tag = "focus:hero:play" }
-        val favorite = button("＋ Listeme ekle") { toggleFavorite(items[index]) }.apply {
-            tag = "focus:hero:favorite"; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        val infoButton = button("Bilgi") {
+            val current = items[index]
+            if (current.kind == Kind.LIVE) showEpg(current) else cinemaDetails(current)
+        }.apply { tag = "focus:hero:info"; maxLines = 1 }
+        val favorite = button("☆") { toggleFavorite(items[index]) }.apply {
+            tag = "focus:hero:favorite"; contentDescription = "Favorilere ekle veya çıkar"
+            setPadding(dp(8), dp(6), dp(8), dp(6))
         }
         weighted(actions, play)
-        weighted(actions, favorite, 0)
+        weighted(actions, infoButton)
+        actions.addView(favorite, LinearLayout.LayoutParams(dp(if (isTv) 54 else 46), -2))
         add(info, actions, bottom = if (items.size > 1) 5 else 0)
         val indicators = row()
         val position = txt("", 12, MUTED, true).apply { gravity = Gravity.CENTER }
         fun update() {
             val media = items[index]
             homeHeroIndex = index
-            val detail = if (media.kind == Kind.LIVE) null else MovieInfo.basic(media)
+            val detail = if (media.kind == Kind.LIVE) null else movieInfoCache[media.id]?.second ?: MovieInfo.basic(media)
             title.text = detail?.title?.ifBlank { media.title } ?: media.title
             facts.text = listOfNotNull(
                 when (media.kind) { Kind.LIVE -> "Canlı TV"; Kind.MOVIE -> "Film"; else -> "Dizi" },
@@ -743,7 +827,9 @@ class MainActivity : AppCompatActivity() {
                 if (description.text.isBlank()) View.GONE else View.VISIBLE
             } else View.GONE
             play.text = if (media.kind == Kind.SERIES) "▶ Bölümler" else "▶ İzle"
-            favorite.text = if (savedFavorites.containsKey(media.id)) "✓ Listemde" else "＋ Listeme ekle"
+            infoButton.text = if (media.kind == Kind.LIVE) "Rehber" else "Bilgi"
+            favorite.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
+            favorite.contentDescription = if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle"
             position.text = "${index + 1} / ${items.size}"
             picture.scaleType = if (media.kind == Kind.LIVE) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
             loadImage(picture, artwork(media))
@@ -774,11 +860,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun shelf(parent: LinearLayout, title: String, destination: Page,
-                      items: List<Media>, resume: Boolean = false) {
+                      items: List<Media>, resume: Boolean = false,
+                      newest: Boolean = false, sorting: Boolean = false) {
         val header = row()
         header.addView(txt(title, if (isTv) 21 else 19, WHITE, true),
             LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(button("Tümü ›") { go(destination) }.apply {
+        header.addView(button("Tümü ›") {
+            if (newest) openNewestLibrary(destination) else go(destination)
+        }.apply {
             minHeight = dp(36); tag = "focus:shelf:$destination"
         })
         add(parent, header, bottom = 7)
@@ -788,8 +877,10 @@ class MainActivity : AppCompatActivity() {
                 Page.SERIES -> Kind.SERIES; else -> null }
             val waiting = key != null && (catalogJobs.containsKey(catalogKey(key)) ||
                 (source != null && !cache.containsKey(key) && catalogErrors[catalogKey(key)] == null))
-            add(parent, button(if (waiting) "Hazırlanıyor…  •  Listeyi aç" else "Listeyi aç") { go(destination) }
-                .apply { tag = "focus:empty:$destination" }, bottom = 14)
+            val label = if (sorting) "Yayın tarihine göre sıralanıyor…" else if (waiting) "Hazırlanıyor…  •  Listeyi aç" else "Listeyi aç"
+            add(parent, button(label) {
+                if (newest) openNewestLibrary(destination) else go(destination)
+            }.apply { tag = "focus:empty:$destination" }, bottom = 14)
             return
         }
         val strip = row().apply {
@@ -826,6 +917,14 @@ class MainActivity : AppCompatActivity() {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             art.addView(picture, FrameLayout.LayoutParams(-1, -1))
+            val release = if (poster) providerRelease(media, movieInfoCache[media.id]?.second) else ProviderRelease(null)
+            if (poster && newest && release.year != null) {
+                val yearBadge = txt(release.year.toString(), 11, WHITE, true).apply {
+                    setPadding(dp(7), dp(3), dp(7), dp(3)); background = shape(0xE50A1422.toInt(), 6)
+                }
+                art.addView(yearBadge, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START)
+                    .apply { setMargins(dp(5), dp(5), 0, 0) })
+            }
             if (!poster) {
                 val badge = txt("● CANLI", 10, WHITE, true).apply {
                     setPadding(dp(7), dp(3), dp(7), dp(3)); background = shape(0xC50A1422.toInt(), 6)
@@ -842,10 +941,10 @@ class MainActivity : AppCompatActivity() {
             })
             val entry = if (resume) watchEntries[media.id] else null
             val sub = entry?.label() ?: if (poster) {
-                val detail = MovieInfo.basic(media)
-                listOfNotNull(detail.year.takeIf { it.isNotBlank() },
+                val detail = movieInfoCache[media.id]?.second ?: MovieInfo.basic(media)
+                listOfNotNull(if (!newest) release.year?.toString() else if (release.year == null) "Yıl bilinmiyor" else null,
                     ProviderScore.parse(detail.providerRating)?.let { "★ ${it.normalizedText()}" })
-                    .joinToString(" • ").ifBlank { media.category }
+                    .joinToString(" • ").ifBlank { detail.genre.ifBlank { media.category } }
             } else guideCache[media.id]?.takeIf {
                 SystemClock.elapsedRealtime() - it.first < 120_000L
             }?.second?.firstOrNull { it.isNow() }?.title ?: media.category
@@ -921,8 +1020,20 @@ class MainActivity : AppCompatActivity() {
         } else if (previous?.filters != filters) putBrowse(key, BrowseMemory(filters))
     }
 
+    private fun defaultBrowseFilters(): BrowseFilters = BrowseFilters(
+        sort = if (series == null && page in listOf(Page.MOVIES, Page.SERIES))
+            LibrarySort.YEAR_NEWEST else LibrarySort.PROVIDER
+    )
+
     private fun restoreBrowse() {
-        applyBrowseFilters(browseKey()?.let { browseMemory[it]?.filters } ?: BrowseFilters())
+        applyBrowseFilters(browseKey()?.let { browseMemory[it]?.filters } ?: defaultBrowseFilters())
+    }
+
+    private fun openNewestLibrary(destination: Page) {
+        if (destination == Page.MOVIES || destination == Page.SERIES) {
+            putBrowse(destination.name, BrowseMemory(BrowseFilters(sort = LibrarySort.YEAR_NEWEST)))
+        }
+        go(destination)
     }
 
     private fun go(target: Page) {
@@ -1020,6 +1131,9 @@ class MainActivity : AppCompatActivity() {
         flushRecent()
         generation++
         homeLoadJob?.cancel(); homeLoadJob = null
+        homeOrderJob?.cancel(); homeOrderJob = null
+        pendingReleaseOrders.values.forEach { it.task.cancel() }
+        pendingReleaseOrders.clear(); releaseOrders.clear()
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         homeHeroIndex = 0
         catalogSearchJob?.cancel()
@@ -1040,7 +1154,64 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetLibraryFilters() {
-        applyBrowseFilters(BrowseFilters())
+        applyBrowseFilters(defaultBrowseFilters())
+    }
+
+    private fun invalidateReleaseOrder(kind: Kind) {
+        releaseOrders.remove(kind)
+        pendingReleaseOrders.remove(kind)?.task?.cancel()
+    }
+
+    private fun readyReleaseOrder(kind: Kind, snapshot: List<Media>, year: Int): List<Media>? {
+        val ready = releaseOrders[kind] ?: return null
+        return ready.items.takeIf { ready.snapshot === snapshot && ready.revision == detailsRevision && ready.year == year }
+    }
+
+    private suspend fun getReleaseOrder(kind: Kind, snapshot: List<Media>, revision: Long,
+                                        year: Int, details: Map<String, MovieInfo>, session: Long): List<Media> {
+        val ready = releaseOrders[kind]
+        if (ready != null && ready.snapshot === snapshot && ready.revision == revision && ready.year == year)
+            return ready.items
+        val old = pendingReleaseOrders[kind]
+        val pending = if (old != null && old.snapshot === snapshot && old.revision == revision &&
+            old.year == year && !old.task.isCancelled) old else {
+            invalidateReleaseOrder(kind)
+            PendingReleaseOrder(snapshot, revision, year, lifecycleScope.async(Dispatchers.Default) {
+                newestCatalog(snapshot, details, year)
+            }).also { pendingReleaseOrders[kind] = it }
+        }
+        val sorted = pending.task.await()
+        if (session == generation && cache[kind] === snapshot && revision == detailsRevision &&
+            pendingReleaseOrders[kind] === pending) {
+            pendingReleaseOrders.remove(kind)
+            releaseOrders[kind] = ReadyReleaseOrder(snapshot, revision, year, sorted)
+        }
+        return sorted
+    }
+
+    private fun prepareHomeReleaseOrders(year: Int) {
+        val wanted = listOf(Kind.MOVIE, Kind.SERIES).mapNotNull { kind ->
+            val snapshot = cache[kind] ?: return@mapNotNull null
+            if (readyReleaseOrder(kind, snapshot, year) != null) null else kind to snapshot
+        }
+        if (wanted.isEmpty()) return
+        val session = generation
+        val revision = detailsRevision
+        val details = movieInfoCache.mapValues { it.value.second }
+        homeOrderJob = lifecycleScope.launch {
+            try {
+                for ((kind, snapshot) in wanted) {
+                    if (generation != session || page != Page.HOME || playing != null ||
+                        cache[kind] !== snapshot || detailsRevision != revision) return@launch
+                    getReleaseOrder(kind, snapshot, revision, year, details, session)
+                }
+                if (generation == session && page == Page.HOME && playing == null &&
+                    revision == detailsRevision && wanted.all { (kind, snapshot) ->
+                        readyReleaseOrder(kind, snapshot, year) != null
+                    }) render()
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) { /* Keep the dashboard usable; opening the catalog can retry sorting. */ }
+        }
     }
 
     private fun invalidateSearchIndex(key: String) {
@@ -1325,7 +1496,9 @@ class MainActivity : AppCompatActivity() {
                 grid.isEnabled = true
                 gridBrowseFilters = filters
                 count.text = if (result.isEmpty()) "Sonuç bulunamadı • filtreleri değiştirebilirsin."
-                    else "${result.size} / ${snapshot.size} " + if (episodeRows) "bölüm" else "içerik"
+                    else "${result.size} / ${snapshot.size} " + (if (episodeRows) "bölüm" else "içerik") +
+                        if (!episodeRows && sort == LibrarySort.YEAR_NEWEST && page in listOf(Page.MOVIES, Page.SERIES))
+                            " • ${currentReleaseYear()} → geçmiş yıllar" else ""
                 if (result.isNotEmpty()) {
                     val found = previous?.itemId?.let { id -> result.indexOfFirst { it.id == id } } ?: -1
                     val position = if (found >= 0) found else (previous?.position ?: 0).coerceIn(0, result.lastIndex)
@@ -1356,6 +1529,35 @@ class MainActivity : AppCompatActivity() {
                             snapshot.filter { (cat == "Tümü" || it.category == cat) && kind.matches(it.kind) }
                         }
                         show(result)
+                    }
+                }
+                return
+            }
+
+            val releaseKind = if (page in listOf(Page.MOVIES, Page.SERIES) && series == null)
+                pageKind() else null
+            val releaseSnapshot = releaseKind?.let { cache[it] }
+            if (releaseKind != null && releaseSnapshot != null && q.isBlank() &&
+                sort == LibrarySort.YEAR_NEWEST && rating <= 0.0 && year == LibraryYear.ALL) {
+                val nowYear = currentReleaseYear()
+                count.text = "Yayın tarihine göre sıralanıyor…"
+                grid.isEnabled = false
+                val revision = detailsRevision
+                val details = movieInfoCache.mapValues { it.value.second }
+                catalogSearchJob = lifecycleScope.launch {
+                    try {
+                        val sorted = getReleaseOrder(releaseKind, releaseSnapshot, revision, nowYear, details, session)
+                        val result = if (cat == "Tümü" && kind == LibraryKind.ALL) sorted else
+                            withContext(Dispatchers.Default) {
+                                sorted.filter { (cat == "Tümü" || it.category == cat) && kind.matches(it.kind) }
+                            }
+                        show(result)
+                    } catch (e: CancellationException) { throw e }
+                      catch (_: Exception) {
+                        if (adapter === items && session == generation && filters == currentBrowseFilters()) {
+                            items.replace(emptyList()); grid.isEnabled = true
+                            count.text = "Liste sıralanamadı. Tekrar dene."
+                        }
                     }
                 }
                 return
@@ -1436,10 +1638,12 @@ class MainActivity : AppCompatActivity() {
             val info = movieInfoCache[media.id]?.second ?: media.metadata
             val entry = watchEntries[media.id]
             val score = ProviderScore.parse(info?.providerRating)?.let { "★ ${it.normalizedText()}/10" }
-            val year = info?.year?.takeIf { it.isNotBlank() }
-                ?: MovieInfo.titleYear(media.title).takeIf { it.isNotBlank() }
+            val release = providerRelease(media, info)
+            val year = release.date.takeIf { it.isNotBlank() }?.let { date ->
+                "${date.substring(8, 10)}.${date.substring(5, 7)}.${date.substring(0, 4)}"
+            } ?: release.year?.toString()
             (card.getChildAt(2) as TextView).text = entry?.remainingLabel() ?: entry?.label()
-                ?: listOfNotNull(if (isPoster) year else null, score, media.category).joinToString(" • ")
+                ?: listOfNotNull(if (isPoster) year ?: "Yıl bilinmiyor" else null, score, media.category).joinToString(" • ")
             val bar = card.getChildAt(3) as ProgressBar
             val percent = entry?.percent()
             bar.visibility = if (percent != null) View.VISIBLE else if (isPoster) View.INVISIBLE else View.GONE
@@ -1503,7 +1707,7 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.5").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.6").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -1567,7 +1771,10 @@ class MainActivity : AppCompatActivity() {
         cache.putAll(prepared.lists)
         if (prepared.live != null) liveIndex = prepared.live
         catalogSavedAt[key] = prepared.snapshot.savedAt
-        prepared.lists.keys.forEach { invalidateSearchIndex(it.name) }
+        prepared.lists.keys.forEach {
+            invalidateSearchIndex(it.name)
+            invalidateReleaseOrder(it)
+        }
     }
 
     private fun resumeLastLiveIfNeeded(key: Kind) {
@@ -1818,7 +2025,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.5", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.6", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -3322,6 +3529,7 @@ class MainActivity : AppCompatActivity() {
     private fun startPlayer(requestedMedia: Media, position: Long) {
         val media = enrichedEpisode(requestedMedia)
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
+        homeOrderJob?.cancel(); homeOrderJob = null
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         rememberBrowse()
         catalogSearchJob?.cancel()
