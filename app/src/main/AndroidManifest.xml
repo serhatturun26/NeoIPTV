@@ -12,7 +12,7 @@
     <application
         android:allowBackup="false"
         android:hardwareAccelerated="true"
-        android:label="NEO IPTV"
+        android:label="${neoLabel}"
         android:icon="@drawable/neo_icon"
         android:banner="@drawable/neo_banner"
         android:supportsRtl="true"
