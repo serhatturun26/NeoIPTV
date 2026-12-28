@@ -101,7 +101,11 @@ class MainActivity : AppCompatActivity() {
     private var playerGuide: TextView? = null
     private var playerGuideJob: Job? = null
     private var guideMediaId: String? = null
-    private var guideText = ""
+    private var guidePrograms: List<EpgProgram> = emptyList()
+    private var playerGuideProgress: ProgressBar? = null
+    private var playerClock: TextView? = null
+    private var playerGuideTime: TextView? = null
+    private val playerClockFormat = java.text.SimpleDateFormat("HH:mm", java.util.Locale("tr", "TR"))
     private var guideCheckedAt = 0L
     private val guideCache = linkedMapOf<String, Pair<Long, List<EpgProgram>>>()
     private lateinit var vault: Vault
@@ -179,7 +183,17 @@ class MainActivity : AppCompatActivity() {
     private var playerTitle: TextView? = null
     private var playerFavorite: TextView? = null
     private var playerVideo: PlayerView? = null
+    private var zapNumbers: Map<String, Int> = emptyMap()
     private var zapChannels: List<Media> = emptyList()
+        set(value) {
+            field = value
+            zapNumbers = value.withIndex().associate { it.value.id to (it.index + 1) }
+        }
+    private var numberEntry = ""
+    private var numberOverlay: TextView? = null
+    private val commitNumberTask = Runnable { commitChannelNumber() }
+    private var recentDirty = false
+    private val saveRecentTask = Runnable { flushRecent() }
     private var playerFrame: FrameLayout? = null
     private var tapSurface: View? = null
     private var channelPanel: View? = null
@@ -898,6 +912,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearCatalogSession() {
+        flushRecent()
         generation++
         homeLoadJob?.cancel(); homeLoadJob = null
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
@@ -1227,7 +1242,7 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.0").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.1").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -1526,7 +1541,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.0", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.1", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -1803,29 +1818,56 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyGuideText() {
-        playerGuide?.text = guideText
-        playerGuide?.visibility = if (guideText.isBlank()) View.GONE else View.VISIBLE
+        val now = System.currentTimeMillis()
+        val live = playing?.kind == Kind.LIVE
+        playerClock?.let {
+            val time = playerClockFormat.format(java.util.Date(now))
+            if (it.text.toString() != time) it.text = time
+        }
+        val programs = if (live && guideMediaId == playing?.id) guidePrograms else emptyList()
+        val current = programs.firstOrNull { it.isNow(now) }
+        val next = programs.filter { (it.startMs ?: 0L) > now }.minByOrNull { it.startMs ?: Long.MAX_VALUE }
+        val text = when {
+            current != null -> "Şimdi: ${current.title}" + (next?.let { "\nSonra: ${it.title}" } ?: "")
+            next != null -> "Sıradaki: ${next.title}"
+            live -> "Yayın rehberi bilgisi yok"
+            else -> ""
+        }
+        playerGuide?.let {
+            if (it.text.toString() != text) it.text = text
+            it.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
+        }
+        val progress = current?.progress(now)
+        playerGuideProgress?.let {
+            it.visibility = if (progress != null) View.VISIBLE else View.GONE
+            if (progress != null) it.progress = progress
+        }
+        val timing = if (current != null) {
+            val start = current.startMs?.let { playerClockFormat.format(java.util.Date(it)) }.orEmpty()
+            val end = current.endMs?.let { playerClockFormat.format(java.util.Date(it)) }.orEmpty()
+            val range = if (start.isNotBlank() && end.isNotBlank()) "$start – $end" else ""
+            val remaining = if (progress != null) current.endMs?.let {
+                "${((it - now).coerceAtLeast(0L) + 59_999L) / 60_000L} dk kaldı"
+            }.orEmpty() else ""
+            listOf(range, remaining).filter { it.isNotBlank() }.joinToString("  •  ")
+        } else ""
+        playerGuideTime?.let {
+            if (it.text.toString() != timing) it.text = timing
+            it.visibility = if (timing.isBlank()) View.GONE else View.VISIBLE
+        }
     }
 
     private fun updateGuide(media: Media) {
         playerGuideJob?.cancel()
         guideCheckedAt = SystemClock.elapsedRealtime()
+        if (guideMediaId != media.id) guidePrograms = emptyList()
         guideMediaId = media.id
-        guideText = ""
         applyGuideText()
         val profile = source ?: return
         if (!profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank()) return
         fun display(programs: List<EpgProgram>) {
-            if (playing?.id != media.id || guideMediaId != media.id) return
-            val now = System.currentTimeMillis()
-            val current = programs.firstOrNull { it.isNow(now) }
-            val next = programs.firstOrNull { (it.startMs ?: 0L) > now }
-            guideText = when {
-                current != null -> "Şimdi: ${current.title}" +
-                    (next?.let { "\nSonra: ${it.title}" } ?: "")
-                next != null -> "Sıradaki: ${next.title}"
-                else -> ""
-            }
+            if (source != profile || playing?.id != media.id || guideMediaId != media.id) return
+            guidePrograms = programs
             applyGuideText()
         }
         val cached = guideCache[media.id]
@@ -1835,9 +1877,9 @@ class MainActivity : AppCompatActivity() {
         }
         playerGuideJob = lifecycleScope.launch {
             try {
-                // Art arda kanal değişiminde her kanal için gereksiz istek gönderme.
-                kotlinx.coroutines.delay(700L)
+                delay(700L)
                 val programs = withContext(Dispatchers.IO) { api.epg(profile, media) }
+                if (source != profile || playing?.id != media.id) return@launch
                 if (guideCache.size >= 100) guideCache.keys.firstOrNull()?.let { guideCache.remove(it) }
                 guideCache[media.id] = SystemClock.elapsedRealtime() to programs
                 display(programs)
@@ -1853,6 +1895,7 @@ class MainActivity : AppCompatActivity() {
         if (p.currentMediaItem?.mediaId != media.id) return
         val now = SystemClock.elapsedRealtime()
         if (p.isPlaying) {
+            retryTask?.let(handler::removeCallbacks); retryTask = null
             bufferingSince = 0L
             if (stableSince == 0L) stableSince = now
             if (now - stableSince >= 30000L) retryCount = 0
@@ -1886,7 +1929,8 @@ class MainActivity : AppCompatActivity() {
         val task = Runnable {
             retryTask = null
             if (player === exo && playing?.id == media.id && (foreground || inPictureMode()) &&
-                exo.currentMediaItem?.mediaId == media.id && !isFinishing && !isDestroyed && exo.playWhenReady) {
+                exo.currentMediaItem?.mediaId == media.id && !isFinishing && !isDestroyed && exo.playWhenReady &&
+                !(exo.playbackState == Player.STATE_READY && exo.playerError == null)) {
                 bufferingSince = SystemClock.elapsedRealtime()
                 val oldPosition = exo.currentPosition.coerceAtLeast(0L)
                 exo.stop()
@@ -2546,6 +2590,7 @@ class MainActivity : AppCompatActivity() {
             toast("Bu cihaz küçük pencere özelliğini desteklemiyor.")
             return
         }
+        clearChannelNumber()
         closeChannelPanel(false)
         hideControls()
         inPipTransition = true
@@ -2653,7 +2698,7 @@ class MainActivity : AppCompatActivity() {
             if (all.size < 2) { toast("Değiştirilecek başka kanal yok."); return }
             zapChannels = all
         }
-        val index = zapChannels.indexOfFirst { it.id == current.id }
+        val index = (zapNumbers[current.id] ?: 0) - 1
         val next = if (index < 0) {
             if (step > 0) 0 else zapChannels.lastIndex
         } else (index + step + zapChannels.size) % zapChannels.size
@@ -2663,7 +2708,70 @@ class MainActivity : AppCompatActivity() {
     private fun rememberMedia(media: Media) {
         val existing = recent.values.filter { it.id != media.id }.take(29)
         recent.clear(); recent[media.id] = media; existing.forEach { recent[it.id] = it }
+        recentDirty = true
+        handler.removeCallbacks(saveRecentTask)
+        // Avoid serializing/encrypting the whole history on every remote press.
+        handler.postDelayed(saveRecentTask, 900L)
+    }
+
+    private fun flushRecent() {
+        handler.removeCallbacks(saveRecentTask)
+        if (!recentDirty) return
+        recentDirty = false
         saveItems("recent", recent.values)
+    }
+
+    private fun switchToLastChannel() {
+        val current = playing ?: return
+        if (current.kind != Kind.LIVE) return
+        val last = recent.values.asSequence()
+            .filter { it.kind == Kind.LIVE && it.id != current.id }
+            .mapNotNull { liveIndex[it.id] ?: zapChannels.firstOrNull { channel -> channel.id == it.id } }
+            .firstOrNull { it.url.isNotBlank() && canView(it) }
+        if (last == null) { toast("Henüz başka bir canlı kanal izlenmedi."); return }
+        if (!zapNumbers.containsKey(last.id)) zapChannels = initialZapList(last)
+        switchLive(last)
+    }
+
+    private fun clearChannelNumber() {
+        handler.removeCallbacks(commitNumberTask)
+        numberEntry = ""
+        numberOverlay?.visibility = View.GONE
+    }
+
+    private fun enterChannelDigit(digit: Int) {
+        if (playing?.kind != Kind.LIVE || inPictureMode() || inPipTransition || channelPanel != null) return
+        // Accept a complete number even when it is invalid; never silently tune a truncated suffix.
+        if (numberEntry.length >= 8) {
+            clearChannelNumber()
+            toast("Geçersiz kanal numarası.")
+            scheduleHide()
+            return
+        }
+        numberEntry += digit.toString()
+        val number = numberEntry.toIntOrNull() ?: 0
+        val candidate = zapChannels.getOrNull(number - 1)
+        numberOverlay?.let {
+            it.text = "Kanal $numberEntry" + if (candidate != null) "\n${candidate.title}" else ""
+            it.visibility = View.VISIBLE
+        }
+        handler.removeCallbacks(commitNumberTask)
+        handler.removeCallbacks(hideControlsTask)
+        handler.postDelayed(commitNumberTask, 1400L)
+    }
+
+    private fun commitChannelNumber() {
+        val number = numberEntry.toIntOrNull()
+        clearChannelNumber()
+        if (number == null || playing?.kind != Kind.LIVE || channelPanel != null ||
+            !foreground || inPictureMode() || inPipTransition) return
+        val candidate = zapChannels.getOrNull(number - 1)
+        if (candidate != null && canView(candidate)) {
+            if (candidate.id == playing?.id) showZapInfo() else switchLive(candidate)
+        } else {
+            toast("Bu listede $number numaralı kanal yok.")
+            scheduleHide()
+        }
     }
 
     private fun updatePlaybackLabels(media: Media) {
@@ -2675,6 +2783,7 @@ class MainActivity : AppCompatActivity() {
         playerCategory?.text = media.category
         playerFavorite?.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
         playerStatus?.text = "Bağlanıyor…"
+        playerQuality?.text = "—"
         playerStatus?.background = shape(0xD82B354B.toInt(), 7)
     }
 
@@ -2702,9 +2811,8 @@ class MainActivity : AppCompatActivity() {
         if (media.kind != Kind.LIVE || media.url.isBlank() || !canView(media)) return
         val exo = player ?: return
         if (playing?.id == media.id) return
-        retryTask?.let(handler::removeCallbacks)
-        retryTask = null
-        exo.stop()
+        clearChannelNumber()
+        // Keep one player/one selected stream; ExoPlayer replaces its media item.
         prepareMedia(exo, media, 0)
         showZapInfo()
     }
@@ -2730,7 +2838,11 @@ class MainActivity : AppCompatActivity() {
             override fun onPlaybackStateChanged(state: Int) {
                 val current = playing ?: return
                 if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
-                if (state == Player.STATE_READY) positionPlayable = true
+                if (state == Player.STATE_READY) {
+                    positionPlayable = true
+                    retryTask?.let(handler::removeCallbacks); retryTask = null
+                }
+                if (state == Player.STATE_IDLE && exo.playerError != null) return
                 playerStatus?.text = when (state) {
                     Player.STATE_BUFFERING -> if (retryCount > 0)
                         "Yeniden bağlanıyor • $retryCount/3" else "Bağlanıyor…"
@@ -2755,10 +2867,23 @@ class MainActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 val current = playing ?: return
                 if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
-                showControls(false)
-                if (error.errorCode in 2000..2999) {
-                    scheduleRetry(exo, current, "Bağlantı kesildi")
-                } else playerStatus?.text = "Yayın açılamadı (${error.errorCode}). Yenile ile tekrar dene."
+                showControls()
+                val http = generateSequence(error.cause) { it.cause }.take(10)
+                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
+                    .firstOrNull()?.responseCode
+                when {
+                    http == 401 || http == 403 -> playerStatus?.text = "Yayın erişimi reddedildi ($http)."
+                    http == 404 || http == 410 -> playerStatus?.text = "Yayın bulunamadı ($http)."
+                    http == 429 -> playerStatus?.text = "Sağlayıcı istek sınırı. Daha sonra yenile."
+                    error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && current.kind == Kind.LIVE ->
+                        scheduleRetry(exo, current, "Canlı yayın konumu yenileniyor")
+                    http != null && http in 500..599 -> scheduleRetry(exo, current, "Sağlayıcı yanıt vermiyor")
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                        error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ->
+                        scheduleRetry(exo, current, "Bağlantı kesildi")
+                    else -> playerStatus?.text = "Yayın açılamadı (${error.errorCode}). Yenile ile tekrar dene."
+                }
             }
         })
         prepareMedia(exo, media, position)
@@ -2783,6 +2908,7 @@ class MainActivity : AppCompatActivity() {
         v.isFocusable = true
         v.isClickable = true
         v.setOnClickListener {
+            clearChannelNumber()
             showControls(false)
             action()
         }
@@ -2793,7 +2919,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun scheduleHide() {
-        if (controlsHidden || inPictureMode() || inPipTransition || epgDialog?.isShowing == true) return
+        if (controlsHidden || numberEntry.isNotEmpty() || inPictureMode() || inPipTransition || epgDialog?.isShowing == true) return
         handler.removeCallbacks(hideControlsTask)
         if (settings.controlSeconds == 0) return
         val p = player ?: return
@@ -2807,6 +2933,7 @@ class MainActivity : AppCompatActivity() {
         if (playing == null || channelPanel != null || inPictureMode() || inPipTransition) return
         controlsHidden = false
         if (isTv) tapSurface?.isFocusable = false
+        (overlayTop as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         overlayTop?.visibility = View.VISIBLE
         overlayBottom?.visibility = View.VISIBLE
         refreshPlayerInfo()
@@ -2829,10 +2956,14 @@ class MainActivity : AppCompatActivity() {
             showControls(false)
             return
         }
+        if (inPictureMode() || inPipTransition || channelPanel != null) return
+        // Keep DPAD focus on the video while only the information strip is visible.
+        (overlayTop as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
         overlayTop?.visibility = View.VISIBLE
         overlayBottom?.visibility = View.GONE
+        refreshPlayerInfo()
         handler.removeCallbacks(hideControlsTask)
-        handler.postDelayed(hideControlsTask, 3000L)
+        handler.postDelayed(hideControlsTask, 3500L)
     }
 
     private fun playbackTime(ms: Long): String {
@@ -2847,12 +2978,21 @@ class MainActivity : AppCompatActivity() {
     private fun refreshPlayerInfo() {
         val p = player ?: return
         val media = playing ?: return
-        playerCategory?.text = if (media.kind == Kind.LIVE) {
-            val number = zapChannels.indexOfFirst { it.id == media.id } + 1
+        val categoryLabel = if (media.kind == Kind.LIVE) {
+            val number = zapNumbers[media.id] ?: 0
             if (number > 0) "Kanal $number · ${media.category}" else media.category
         } else media.category
-        val height = p.videoSize.height
-        playerQuality?.text = if (height >= 2160) "4K" else if (height > 0) "${height}p" else "—"
+        playerCategory?.let { if (it.text.toString() != categoryLabel) it.text = categoryLabel }
+        val sameMedia = p.currentMediaItem?.mediaId == media.id
+        val height = if (sameMedia && p.playbackState == Player.STATE_READY && p.playerError == null) p.videoSize.height else 0
+        val quality = if (height >= 2160) "4K" else if (height > 0) "${height}p" else "—"
+        playerQuality?.let { if (it.text.toString() != quality) it.text = quality }
+        if (media.kind == Kind.LIVE && overlayTop?.visibility == View.VISIBLE) applyGuideText()
+        if (sameMedia && p.playbackState == Player.STATE_READY && p.playerError == null && retryTask == null) {
+            val label = if (!p.playWhenReady) "Duraklatıldı" else if (media.kind == Kind.LIVE) "● CANLI" else "Oynatılıyor"
+            playerStatus?.let { if (it.text.toString() != label) it.text = label }
+        }
+        if (media.kind == Kind.LIVE) return
         playerPlayPause?.text = if (p.playWhenReady) "Ⅱ" else "▶"
         playerPlayPause?.contentDescription = if (p.playWhenReady) "Duraklat" else "Oynat"
         val duration = p.duration
@@ -2926,7 +3066,31 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
-            if (playing?.kind == Kind.LIVE) {
+            if (playing?.kind == Kind.LIVE && !inPictureMode() && !inPipTransition) {
+                if (isTv) {
+                    val digit = when (key) {
+                        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> key - KeyEvent.KEYCODE_0
+                        in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> key - KeyEvent.KEYCODE_NUMPAD_0
+                        else -> -1
+                    }
+                    if (digit >= 0) {
+                        if (firstDown) enterChannelDigit(digit)
+                        return true
+                    }
+                    if (numberEntry.isNotEmpty() && key in listOf(KeyEvent.KEYCODE_DPAD_CENTER,
+                            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BACK)) {
+                        if (firstDown) {
+                            consumedRevealKey = key
+                            if (key == KeyEvent.KEYCODE_BACK) { clearChannelNumber(); scheduleHide() }
+                            else commitChannelNumber()
+                        }
+                        return true
+                    }
+                    if (key == KeyEvent.KEYCODE_LAST_CHANNEL) {
+                        if (firstDown) { clearChannelNumber(); switchToLastChannel() }
+                        return true
+                    }
+                }
                 val delta = when (key) {
                     KeyEvent.KEYCODE_CHANNEL_UP -> 1
                     KeyEvent.KEYCODE_CHANNEL_DOWN -> -1
@@ -2937,6 +3101,7 @@ class MainActivity : AppCompatActivity() {
                 if (delta != 0) {
                     if (firstDown) {
                         consumedRevealKey = key
+                        clearChannelNumber()
                         zap(delta)
                         // Tam ekranda art arda kanal degistirilebilir.
                         showZapInfo()
@@ -2969,6 +3134,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPlayerUi(media: Media) {
         playerLayoutOrientation = resources.configuration.orientation
+        clearChannelNumber()
+        numberOverlay = null
+        playerClock = null; playerGuideTime = null; playerGuideProgress = null
         handler.removeCallbacks(hideControlsTask)
         handler.removeCallbacks(progressTask)
         channelPanel = null
@@ -3051,18 +3219,34 @@ class MainActivity : AppCompatActivity() {
         playerStatus = txt("Bağlanıyor…", 11, WHITE, true)
         playerStatus?.setPadding(dp(9), dp(5), dp(9), dp(5))
         playerStatus?.background = shape(0xD82B354B.toInt(), 7)
-        metadata.addView(playerStatus!!)
+        playerStatus?.maxLines = 2
+        playerStatus?.maxWidth = dp(if (isTv) 390 else 230)
+        metadata.addView(playerStatus!!, LinearLayout.LayoutParams(-2, -2))
         playerQuality = txt("—", 11, LAVENDER, true)
         playerQuality?.setPadding(dp(10), dp(5), dp(10), dp(5))
         playerQuality?.background = shape(0xC5222B40.toInt(), 7)
         metadata.addView(playerQuality!!, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(7) })
-        add(top, metadata)
-        playerGuide = txt("", if (isTv) 14 else 12, WHITE).apply {
+        if (media.kind == Kind.LIVE) {
+            metadata.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            playerClock = txt("", 14, WHITE, true).apply { setPadding(dp(12), 0, 0, 0) }
+            metadata.addView(playerClock!!)
+        }
+        add(top, metadata, bottom = 5)
+        playerGuide = txt("", if (isTv) 15 else 12, WHITE).apply {
             maxLines = 2
             ellipsize = android.text.TextUtils.TruncateAt.END
             visibility = View.GONE
         }
-        add(top, playerGuide!!, bottom = 4)
+        add(top, playerGuide!!, bottom = 3)
+        if (media.kind == Kind.LIVE) {
+            playerGuideProgress = watchBar().apply {
+                progressTintList = android.content.res.ColorStateList.valueOf(LAVENDER)
+                visibility = View.GONE
+            }
+            add(top, playerGuideProgress!!, -1, dp(5), 3)
+            playerGuideTime = txt("", 11, MUTED, true).apply { visibility = View.GONE }
+            add(top, playerGuideTime!!)
+        }
         applyGuideText()
         overlayTop = top
         container.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
@@ -3077,7 +3261,8 @@ class MainActivity : AppCompatActivity() {
             val channels = playerButton("▦  Kanallar", "Kanal listesini aç", true) { showChannelPicker() }
             primaryControl = channels
             main.addView(channels, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(6) })
-            weighted(main, playerButton("›", "Sonraki kanal") { zap(1) }, 0)
+            weighted(main, playerButton("›", "Sonraki kanal") { zap(1) })
+            weighted(main, playerButton("↩ Son kanal", "Son izlenen kanala dön") { switchToLastChannel() }, 0)
             add(bottom, main, bottom = 8)
         } else {
             val time = txt("00:00", 12, MUTED)
@@ -3147,6 +3332,18 @@ class MainActivity : AppCompatActivity() {
         add(bottom, actions)
         overlayBottom = bottom
         container.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        if (media.kind == Kind.LIVE) {
+            numberOverlay = txt("", if (isTv) 22 else 18, WHITE, true).apply {
+                background = shape(0xEB111F2E.toInt(), 14, LAVENDER)
+                setPadding(dp(18), dp(12), dp(18), dp(12))
+                maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
+                maxWidth = dp(if (isTv) 360 else 260)
+                visibility = View.GONE
+                isFocusable = false; isClickable = false
+            }
+            container.addView(numberOverlay!!, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END)
+                .apply { marginEnd = dp(margin) })
+        }
 
         setContentView(container)
         immersive(true)
@@ -3167,10 +3364,15 @@ class MainActivity : AppCompatActivity() {
         val frame = playerFrame ?: return
         val available = allLiveChannels(current)
         if (available.isEmpty()) { toast("Kanal listesi boş."); return }
+        val categoryItems = available.filter { it.category == current.category }.ifEmpty { available }
+        val allNumbers = available.withIndex().associate { it.value.id to (it.index + 1) }
+        val categoryNumbers = categoryItems.withIndex().associate { it.value.id to (it.index + 1) }
         var showAll = all || zapChannels.isEmpty() || zapChannels.size == available.size
-        var baseItems = if (showAll) available else zapChannels
+        var baseItems = if (showAll) available else categoryItems
         var visibleItems = baseItems
+        var panelNumbers = if (showAll) allNumbers else categoryNumbers
 
+        clearChannelNumber()
         hideControls()
         val layer = FrameLayout(this)
         layer.isClickable = true
@@ -3255,7 +3457,7 @@ class MainActivity : AppCompatActivity() {
                     else shape(PANEL, 12)
                 val logo = itemView.getChildAt(0) as ImageView
                 val details = itemView.getChildAt(1) as LinearLayout
-                (details.getChildAt(0) as TextView).text = item.title
+                (details.getChildAt(0) as TextView).text = "${panelNumbers[item.id] ?: position + 1}. ${item.title}"
                 (details.getChildAt(1) as TextView).text = item.category
                 (itemView.getChildAt(2) as TextView).text = if (active) "●" else ""
                 loadImage(logo, item.image)
@@ -3268,11 +3470,12 @@ class MainActivity : AppCompatActivity() {
 
         fun refreshList(scrollToPlaying: Boolean = false) {
             val term = search.text.toString().trim()
-            baseItems = if (showAll) available else {
-                available.filter { it.category == current.category }.ifEmpty { available }
-            }
-            visibleItems = baseItems.filter {
-                term.isBlank() || it.title.contains(term, true) || it.category.contains(term, true)
+            baseItems = if (showAll) available else categoryItems
+            panelNumbers = if (showAll) allNumbers else categoryNumbers
+            val number = term.toIntOrNull()
+            visibleItems = if (term.isBlank()) baseItems else baseItems.filter {
+                it.title.contains(term, true) || it.category.contains(term, true) ||
+                    (number != null && panelNumbers[it.id] == number)
             }
             count.text = "${visibleItems.size} kanal"
             categoryTab.background = selector(if (showAll) PANEL else PURPLE)
@@ -3366,9 +3569,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
-        savePosition(); retryTask?.let(handler::removeCallbacks); retryTask = null
+        savePosition(); flushRecent(); retryTask?.let(handler::removeCallbacks); retryTask = null
+        clearChannelNumber(); numberOverlay = null
         playerGuideJob?.cancel(); playerGuideJob = null
-        guideMediaId = null; guideText = ""; guideCheckedAt = 0L; playerGuide = null; playerLogo = null
+        guideMediaId = null; guidePrograms = emptyList(); guideCheckedAt = 0L
+        playerGuide = null; playerLogo = null; playerGuideTime = null; playerGuideProgress = null; playerClock = null
         bufferingSince = 0L; stableSince = 0L
         handler.removeCallbacks(hideControlsTask)
         handler.removeCallbacks(progressTask)
@@ -3409,6 +3614,7 @@ class MainActivity : AppCompatActivity() {
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         when {
+            numberEntry.isNotEmpty() -> { clearChannelNumber(); scheduleHide() }
             channelPanel != null -> closeChannelPanel()
             playing != null && controlsHidden -> showControls()
             playing != null -> closePlayer()
@@ -3425,6 +3631,7 @@ class MainActivity : AppCompatActivity() {
             pairConfirmation?.dismiss()
         }
         foreground = false
+        clearChannelNumber(); flushRecent()
         handler.removeCallbacks(dailyCatalogCheck)
         bufferingSince = 0L; stableSince = 0L
         savePosition()
