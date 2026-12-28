@@ -32,6 +32,8 @@ import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -67,6 +69,18 @@ private enum class Page(val label: String, val glyph: String) {
 @UnstableApi
 class MainActivity : AppCompatActivity() {
     private val api = Catalog()
+    private var pairDialog: AlertDialog? = null
+    private var pairConfirmation: AlertDialog? = null
+    private var pairJob: Job? = null
+    private var initialQrShown = false
+    private val qrScanner = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents
+        if (raw != null && !isTv) {
+            val ticket = PairTicket.parse(raw)
+            if (ticket == null) toast("Geçerli bir NEO IPTV eşleştirme QR kodu değil.")
+            else selectAccountForTv(ticket)
+        }
+    }
     private var movieInfoDialog: Dialog? = null
     private var movieInfoJob: Job? = null
     private val movieInfoCache = linkedMapOf<String, Pair<Long, MovieInfo>>()
@@ -416,6 +430,9 @@ class MainActivity : AppCompatActivity() {
         }
         hero.addView(heroAction, LinearLayout.LayoutParams(if (isTv) dp(220) else -1, -2))
         add(inner, hero, bottom = 12)
+        add(inner, button(if (isTv) "▦  Telefonla hesap ekle" else "▦  TV’ye gönder", true) {
+            if (isTv) showTvPairing() else scanTvQr()
+        }, bottom = 12)
         lastLive()?.let { last ->
             add(inner, button("▶  Son kanal: ${last.title}", true) { openMedia(last) }
                 .apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, bottom = 12)
@@ -1219,7 +1236,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 3.7", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 3.8", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -1597,6 +1614,9 @@ class MainActivity : AppCompatActivity() {
         val inner = scrollBody()
         line(inner, "Yayın hesapları", 24); gap(inner)
         add(inner, button("+ Yeni hesap", true) { pickSourceType() }, bottom = 12)
+        add(inner, button(if (isTv) "▦  Telefonla hesap ekle" else "▦  TV’ye gönder", true) {
+            if (isTv) showTvPairing() else scanTvQr()
+        }, bottom = 12)
         if (profiles.isEmpty()) add(inner, txt("Henüz hesap yok.", 15, MUTED))
         profiles.forEach { profile ->
             val card = col().apply { background = shape(PANEL, 14); setPadding(dp(14), dp(12), dp(14), dp(12)) }
@@ -1614,8 +1634,258 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun pickSourceType() {
+        val options = if (isTv) arrayOf("Telefonla QR üzerinden ekle", "Xtream Codes", "M3U / M3U8 URL")
+            else arrayOf("Xtream Codes", "M3U / M3U8 URL")
         AlertDialog.Builder(this).setTitle("Yayın kaynağı ekle")
-            .setItems(arrayOf("Xtream Codes", "M3U / M3U8 URL")) { _, i -> sourceForm(i == 0) }.show()
+            .setItems(options) { _, i ->
+                if (isTv && i == 0) showTvPairing()
+                else sourceForm(i == if (isTv) 1 else 0)
+            }.show()
+    }
+
+    private fun scanTvQr() {
+        if (isTv) return
+        if (!packageManager.hasSystemFeature("android.hardware.camera") &&
+            !packageManager.hasSystemFeature("android.hardware.camera.front")) {
+            toast("Bu cihazda QR okuyabilecek kamera bulunamadı.")
+            return
+        }
+        try {
+            qrScanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Kendi TV’ndeki NEO IPTV QR kodunu okut")
+                .setBeepEnabled(false).setOrientationLocked(false))
+        } catch (_: Exception) {
+            toast("Kamera açılamadı. Kamera iznini kontrol et.")
+        }
+    }
+
+    private fun showTvPairing() {
+        if (!isTv || pairDialog?.isShowing == true) return
+        val content = col().apply {
+            setPadding(dp(24), dp(12), dp(24), dp(12))
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        val hint = txt("QR hazırlanıyor…", 17, WHITE, true).apply {
+            gravity = Gravity.CENTER
+        }
+        val image = ImageView(this).apply {
+            visibility = View.GONE
+            contentDescription = "Telefonla eşleştirme QR kodu"
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val maxQr = (resources.displayMetrics.heightPixels * .48f).toInt()
+        val qrSize = minOf(dp(320), maxQr)
+        add(content, hint, bottom = 10)
+        content.addView(image, LinearLayout.LayoutParams(qrSize, qrSize))
+        add(content, txt("Telefonda NEO IPTV → TV’ye gönder bölümünü aç. İki cihaz aynı yerel ağda olmalı.", 14, MUTED)
+            .apply { gravity = Gravity.CENTER }, bottom = 6)
+        val timer = txt("", 14, LAVENDER, true).apply { gravity = Gravity.CENTER }
+        add(content, timer)
+        val dialog = AlertDialog.Builder(this).setTitle("Telefonla hesap ekle")
+            .setView(content).setNegativeButton("Kapat", null).create()
+        pairDialog = dialog
+        // Keep ownership even if the Activity is stopped while a socket is being opened.
+        val opened = java.util.concurrent.atomic.AtomicReference<TvPairing.Server?>()
+        dialog.setOnDismissListener {
+            if (pairDialog === dialog) {
+                pairDialog = null
+                pairJob?.cancel()
+                pairJob = null
+            }
+            opened.getAndSet(null)?.close()
+        }
+        dialog.show()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        pairJob = lifecycleScope.launch {
+            var countdown: Job? = null
+            try {
+                val server = withContext(Dispatchers.IO) {
+                    val created = TvPairing.open(applicationContext)
+                    opened.set(created)
+                    created
+                }
+                if (!dialog.isShowing) return@launch
+                val bitmap = withContext(Dispatchers.IO) { TvPairing.qrBitmap(server.ticket) }
+                if (!dialog.isShowing) return@launch
+                image.setImageBitmap(bitmap)
+                image.visibility = View.VISIBLE
+                hint.text = "QR kodu telefonunla okut"
+                val deadline = SystemClock.elapsedRealtime() + TvPairing.SESSION_SECONDS * 1000L
+                countdown = launch {
+                    while (dialog.isShowing) {
+                        val seconds = ((deadline - SystemClock.elapsedRealtime() + 999L) / 1000L)
+                            .coerceAtLeast(0L)
+                        timer.text = "Kod süresi: %d:%02d".format(seconds / 60, seconds % 60)
+                        if (seconds == 0L) {
+                            server.close()
+                            break
+                        }
+                        delay(1000L)
+                    }
+                }
+                val profile = withContext(Dispatchers.IO) { server.awaitAccount() }
+                if (!dialog.isShowing) return@launch
+                // Detach the completed job before dismissing; no cancellation of confirmation.
+                pairJob = null
+                dialog.dismiss()
+                if (profile == null) toast("Eşleştirme sona erdi. Yeni QR kod oluştur.")
+                else confirmTvAccount(profile)
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) {
+                if (dialog.isShowing) {
+                    hint.text = "Yerel ağ bağlantısı bulunamadı."
+                    timer.text = "TV’yi Wi-Fi veya Ethernet ağına bağlayıp tekrar dene."
+                    image.visibility = View.GONE
+                }
+            } finally {
+                countdown?.cancel()
+                opened.getAndSet(null)?.close()
+            }
+        }
+    }
+
+    private fun selectAccountForTv(ticket: PairTicket) {
+        if (isTv) return
+        val saved = profiles.toList()
+        val labels = saved.map { p ->
+            p.name + if (p.xtream) " • Xtream" else " • M3U"
+        } + listOf("+ Yeni Xtream hesabı", "+ Yeni M3U / M3U8 URL")
+        AlertDialog.Builder(this).setTitle("TV’ye hangi hesabı gönderelim?")
+            .setItems(labels.toTypedArray()) { _, index ->
+                if (index < saved.size) {
+                    val profile = saved[index]
+                    AlertDialog.Builder(this).setTitle("Hesabı TV’ye gönder?")
+                        .setMessage("${profile.name}\nHesap bilgileri taradığın TV’ye şifreli olarak gönderilecek.")
+                        .setNegativeButton("İptal", null)
+                        .setPositiveButton("Gönder") { _, _ -> sendAccountToTv(ticket, profile) }.show()
+                } else pairAccountForm(ticket, index == saved.size)
+            }.setNegativeButton("İptal", null).show()
+    }
+
+    private fun pairAccountForm(ticket: PairTicket, xtream: Boolean) {
+        val fields = col().apply { setPadding(dp(20), dp(12), dp(20), dp(8)) }
+        fun field(label: String, initial: String, type: Int): EditText {
+            add(fields, txt(label, 13, MUTED), bottom = 4)
+            val input = EditText(this@MainActivity).apply {
+                setSingleLine(true)
+                inputType = type
+                setText(initial)
+                setTextColor(WHITE)
+                background = selector(PANEL)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+            }
+            add(fields, input, -1, dp(48), 10)
+            return input
+        }
+        val name = field("Hesap adı", if (xtream) "IPTV hesabım" else "M3U listem", InputType.TYPE_CLASS_TEXT)
+        val address = field(if (xtream) "Sunucu adresi" else "M3U / M3U8 URL", "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        val user = if (xtream) field("Kullanıcı adı", "", InputType.TYPE_CLASS_TEXT) else null
+        val password = if (xtream) field("Şifre", "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD) else null
+        val scroll = ScrollView(this).apply { addView(fields) }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (xtream) "TV’ye Xtream gönder" else "TV’ye M3U / M3U8 gönder")
+            .setView(scroll).setNegativeButton("İptal", null).setPositiveButton("Gönder", null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val profile = Source(java.util.UUID.randomUUID().toString(),
+                    name.text.toString().trim(), xtream, address.text.toString().trim(),
+                    user?.text?.toString()?.trim().orEmpty(), password?.text?.toString().orEmpty())
+                if (!TvPairing.validSource(profile)) {
+                    toast("Alanları kontrol et. Adres http:// veya https:// ile başlamalı.")
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                sendAccountToTv(ticket, profile)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun sendAccountToTv(ticket: PairTicket, profile: Source) {
+        if (!TvPairing.validSource(profile)) {
+            toast("Hesap bilgileri geçerli değil.")
+            return
+        }
+        val dialog = AlertDialog.Builder(this).setTitle("TV’ye gönderiliyor…")
+            .setMessage("Yerel ağ bağlantısı kuruluyor.").setCancelable(false).create()
+        dialog.show()
+        lifecycleScope.launch {
+            try {
+                withContext(Dispatchers.IO) { TvPairing.send(ticket, profile) }
+                dialog.dismiss()
+                if (!isFinishing && !isDestroyed) AlertDialog.Builder(this@MainActivity)
+                    .setTitle("TV hesabı aldı")
+                    .setMessage("Hesabı eklemek için televizyon ekranındaki onay düğmesine bas.")
+                    .setPositiveButton("Tamam", null).show()
+            } catch (e: CancellationException) { throw e }
+              catch (_: Exception) {
+                if (!isFinishing && !isDestroyed)
+                    toast("Gönderilemedi. Aynı ağda olduğunuzu kontrol et ve TV’de yeni QR aç.")
+            } finally { dialog.dismiss() }
+        }
+    }
+
+    private fun confirmTvAccount(profile: Source) {
+        val host = profile.address.toHttpUrlOrNull()?.host.orEmpty()
+        val type = if (profile.xtream) "Xtream Codes" else "M3U / M3U8"
+        val dialog = AlertDialog.Builder(this).setTitle("Telefondan hesap geldi")
+            .setMessage("${profile.name}\n$type\n$host\n\nBu hesabı TV’ye ekleyip etkinleştirmek istiyor musun?")
+            .setNegativeButton("Reddet", null).setPositiveButton("Onayla", null).create()
+        pairConfirmation = dialog
+        dialog.setOnDismissListener { if (pairConfirmation === dialog) pairConfirmation = null }
+        dialog.setOnShowListener {
+            val positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            positive.setOnClickListener {
+                val existing = profiles.firstOrNull {
+                    it.xtream == profile.xtream && it.address == profile.address &&
+                        it.user == profile.user && it.password == profile.password
+                }
+                if (existing != null) {
+                    dialog.dismiss()
+                    activate(existing)
+                    toast("Kayıtlı hesap etkinleştirildi.")
+                    return@setOnClickListener
+                }
+                positive.isEnabled = false
+                positive.text = "Kontrol ediliyor…"
+                lifecycleScope.launch {
+                    try {
+                        val initial = withContext(Dispatchers.IO) {
+                            api.verify(profile)
+                            if (profile.xtream) null else api.playlist(profile)
+                        }
+                        if (!dialog.isShowing || !foreground) return@launch
+                        profiles.add(profile)
+                        try { saveProfiles() }
+                        catch (_: Exception) {
+                            profiles.remove(profile)
+                            toast("Hesap güvenli şekilde kaydedilemedi.")
+                            return@launch
+                        }
+                        val preloadedAt = if (initial != null) System.currentTimeMillis() else 0L
+                        val preloadSaved = if (initial != null) withContext(Dispatchers.IO) {
+                            catalogStore.write(profile, Kind.LIVE, StoredCatalog(preloadedAt, initial))
+                        } else true
+                        if (!isDestroyed) {
+                            dialog.dismiss()
+                            activate(profile, initial, preloadedAt)
+                            toast(if (preloadSaved) "Hesap TV’ye eklendi." else "Hesap eklendi. Listeyi Yenile.")
+                        }
+                    } catch (e: CancellationException) { throw e }
+                      catch (_: Exception) {
+                        if (dialog.isShowing) toast("Sağlayıcı bağlantısı başarısız. Bilgileri kontrol et.")
+                    } finally {
+                        if (dialog.isShowing) {
+                            positive.isEnabled = true
+                            positive.text = "Onayla"
+                        }
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun sourceForm(xtream: Boolean, original: Source? = null) {
@@ -2855,6 +3125,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        if (isTv) {
+            pairDialog?.dismiss()
+            pairConfirmation?.dismiss()
+        }
         foreground = false
         handler.removeCallbacks(dailyCatalogCheck)
         bufferingSince = 0L; stableSince = 0L
@@ -2875,6 +3149,12 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         foreground = true
+        if (isTv && source == null && !initialQrShown) {
+            initialQrShown = true
+            handler.post {
+                if (foreground && source == null && !isFinishing && !isDestroyed) showTvPairing()
+            }
+        }
         resumeLastLiveIfNeeded(Kind.LIVE)
         refreshDueCatalogs()
         handler.removeCallbacks(dailyCatalogCheck)
@@ -2895,6 +3175,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pairDialog?.dismiss()
+        pairConfirmation?.dismiss()
+        pairJob?.cancel()
         handler.removeCallbacks(dailyCatalogCheck)
         catalogSearchJob?.cancel()
         movieInfoJob?.cancel()
