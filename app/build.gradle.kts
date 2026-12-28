@@ -11,11 +11,21 @@ android {
         applicationId = "com.neoiptv.player"
         minSdk = 23
         targetSdk = 34
-        versionCode = 12
-        versionName = "3.9"
+        versionCode = 13
+        versionName = "4.0"
+        manifestPlaceholders["neoLabel"] = "NEO IPTV"
     }
     buildTypes {
         release { isMinifyEnabled = false }
+        // Installs next to the original app; separate data and Android Keystore.
+        create("preview") {
+            initWith(getByName("debug"))
+            signingConfig = signingConfigs.getByName("debug")
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-test"
+            manifestPlaceholders["neoLabel"] = "NEO IPTV 4.0 Test"
+            matchingFallbacks += listOf("debug")
+        }
     }
     compileOptions {
         isCoreLibraryDesugaringEnabled = true
