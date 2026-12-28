@@ -116,7 +116,7 @@ class MainActivity : AppCompatActivity() {
     private var catalogSearchJob: Job? = null
     private var librarySort = LibrarySort.PROVIDER
     private var libraryKind = LibraryKind.ALL
-    private var minimumImdb = 0.0
+    private var minimumProviderScore = 0.0
     private var positionPlayable = false
     private var lastPositionSave = 0L
     private var source: Source? = null
@@ -131,7 +131,7 @@ class MainActivity : AppCompatActivity() {
         val category: String,
         val sort: LibrarySort,
         val kind: LibraryKind,
-        val minimumImdb: Double
+        val minimumProviderScore: Double
     )
     private var settingsOrigin: SettingsOrigin? = null
     // Downloads are owned by the active account, not by individual screens.
@@ -525,7 +525,7 @@ class MainActivity : AppCompatActivity() {
         if (target == Page.SETTINGS) {
             if (page == Page.SETTINGS) return
             settingsOrigin = SettingsOrigin(page, series, query, category,
-                librarySort, libraryKind, minimumImdb)
+                librarySort, libraryKind, minimumProviderScore)
         } else {
             settingsOrigin = null
         }
@@ -548,7 +548,7 @@ class MainActivity : AppCompatActivity() {
         category = previous.category
         librarySort = previous.sort
         libraryKind = previous.kind
-        minimumImdb = previous.minimumImdb
+        minimumProviderScore = previous.minimumProviderScore
         notice = ""
         val openedSeries = series
         val kind = visibleCatalogKind()
@@ -629,7 +629,7 @@ class MainActivity : AppCompatActivity() {
     private fun resetLibraryFilters() {
         librarySort = LibrarySort.PROVIDER
         libraryKind = LibraryKind.ALL
-        minimumImdb = 0.0
+        minimumProviderScore = 0.0
     }
 
     private fun watchBar(): ProgressBar =
@@ -733,7 +733,8 @@ class MainActivity : AppCompatActivity() {
         if (page == Page.GUIDE) add(body, txt("Program listesini görmek için bir kanal seç.", 13, MUTED), bottom = 8)
         val filterRow = row()
         val search = EditText(this).apply {
-            hint = "İçerik ara…"; setText(query); setSingleLine(true)
+            hint = if (page == Page.MOVIES || page == Page.SERIES) "İçerik veya puan:8 ara…" else "İçerik ara…"
+            setText(query); setSingleLine(true)
             setTextColor(WHITE); setHintTextColor(MUTED); textSize = 14f
             background = selector(PANEL)
             setPadding(dp(12), dp(8), dp(12), dp(8)); minHeight = dp(46)
@@ -761,13 +762,16 @@ class MainActivity : AppCompatActivity() {
                     librarySort = sortOptions[i]; dialog.dismiss(); render()
                 }.setNegativeButton("Kapat", null).show()
         }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
-        if (hasVod) weighted(filters, button(if (minimumImdb > 0) "IMDb ≥ ${minimumImdb.toInt()}" else "IMDb ▾") {
+        if (hasVod) weighted(filters, button(if (minimumProviderScore > 0) "Puan ≥ ${minimumProviderScore.toInt()}/10" else "Sağlayıcı puanı ▾") {
             val scores = listOf(0.0, 5.0, 6.0, 7.0, 8.0, 9.0)
-            val labels = scores.map { if (it == 0.0) "Tüm puanlar" else "${it.toInt()} ve üzeri" }
-            AlertDialog.Builder(this).setTitle("Sağlayıcının IMDb puanı")
-                .setSingleChoiceItems(labels.toTypedArray(), scores.indexOf(minimumImdb)) { dialog, i ->
-                    minimumImdb = scores[i]; dialog.dismiss(); render()
+            val labels = scores.map { if (it == 0.0) "Tüm içerikler" else "${it.toInt()} / 10 ve üzeri" }
+            AlertDialog.Builder(this).setTitle("Sağlayıcı puanı (10 üzerinden)")
+                .setSingleChoiceItems(labels.toTypedArray(), scores.indexOf(minimumProviderScore)) { dialog, i ->
+                    minimumProviderScore = scores[i]; dialog.dismiss(); render()
                 }.setNegativeButton("Kapat", null).show()
+        }.apply {
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
         }, 0)
         add(body, filters, bottom = 6)
         if (page in listOf(Page.FAVORITES, Page.RECENT, Page.CONTINUE)) {
@@ -775,7 +779,7 @@ class MainActivity : AppCompatActivity() {
             val typeRow = row()
             types.forEach { type ->
                 weighted(typeRow, button(type.label, type == libraryKind) {
-                    libraryKind = type; minimumImdb = 0.0; render()
+                    libraryKind = type; minimumProviderScore = 0.0; render()
                 }.apply { maxLines = 1 })
             }
             add(body, typeRow, bottom = 6)
@@ -820,12 +824,12 @@ class MainActivity : AppCompatActivity() {
             val cat = category
             val sort = librarySort
             val kind = libraryKind
-            val rating = minimumImdb
+            val rating = minimumProviderScore
             fun show(result: List<Media>) {
                 if (adapter !== items || playing != null || session != generation) return
                 items.replace(result)
                 count.text = if (result.isEmpty()) {
-                    if (rating > 0) "Bu aralıkta sağlayıcı IMDb puanı bulunan içerik yok."
+                    if (rating > 0) "Bu puan aralığında içerik bulunamadı."
                     else "Sonuç bulunamadı"
                 } else "${result.size} / ${snapshot.size} içerik"
             }
@@ -904,7 +908,7 @@ class MainActivity : AppCompatActivity() {
             (card.getChildAt(1) as TextView).text = (if (savedFavorites.containsKey(media.id)) "★ " else "") + media.title
             val info = movieInfoCache[media.id]?.second ?: media.metadata
             val entry = watchEntries[media.id]
-            val score = info?.imdbRating?.takeIf { it.isNotBlank() }?.let { "IMDb $it" }
+            val score = ProviderScore.parse(info?.providerRating)?.let { "★ ${it.normalizedText()}/10" }
             val year = info?.year?.takeIf { it.isNotBlank() }
                 ?: MovieInfo.titleYear(media.title).takeIf { it.isNotBlank() }
             (card.getChildAt(2) as TextView).text = entry?.label()
@@ -1215,7 +1219,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 3.6", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 3.7", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -1351,11 +1355,11 @@ class MainActivity : AppCompatActivity() {
         add(summary, title, bottom = 6)
         val facts = txt("", if (isTv) 15 else 13, MUTED)
         add(summary, facts, bottom = 10)
-        val imdb = txt("", if (isTv) 20 else 16, WHITE, true).apply {
+        val providerBadge = txt("", if (isTv) 20 else 16, WHITE, true).apply {
             setPadding(dp(10), dp(8), dp(10), dp(8))
             background = shape(0xFF70531B.toInt(), 10)
         }
-        add(summary, imdb, bottom = 6)
+        add(summary, providerBadge, bottom = 6)
         val sourceRating = txt("", 12, MUTED).apply { visibility = View.GONE }
         add(summary, sourceRating, bottom = 4)
         val ratingNote = txt("", 12, MUTED)
@@ -1408,14 +1412,19 @@ class MainActivity : AppCompatActivity() {
             title.text = info.title.ifBlank { media.title }
             facts.text = listOf(info.year, info.duration, info.genre.ifBlank { media.category })
                 .filter { it.isNotBlank() }.joinToString("  •  ")
-            val score = info.imdbRating.toDoubleOrNull()
-            imdb.text = if (score != null) "IMDb  ${info.imdbRating}/10"
-                else if (pending) "IMDb  —" else "IMDb  • Bilgi yok"
-            ratingNote.text = if (score != null) "Sağlayıcının gönderdiği IMDb değeri"
-                else if (pending) "Puan bilgisi bekleniyor"
-                else "Sağlayıcı IMDb puanı bildirmedi."
-            sourceRating.visibility = if (info.providerRating.isBlank()) View.GONE else View.VISIBLE
-            sourceRating.text = "Sağlayıcı puanı: ${info.providerRating}"
+            val score = ProviderScore.parse(info.providerRating)
+            providerBadge.text = if (score != null) "★ Sağlayıcı  ${score.normalizedText()}/10"
+                else if (pending) "Sağlayıcı puanı  —" else "Sağlayıcı puanı yok"
+            val showOriginal = score != null && score.declaredScale != 10
+            sourceRating.visibility = if (showOriginal) View.VISIBLE else View.GONE
+            sourceRating.text = if (showOriginal) "Gelen değer: ${score?.sourceText().orEmpty()}" else ""
+            ratingNote.text = when {
+                score == null && pending -> "Puan bilgisi bekleniyor"
+                score == null -> "Sağlayıcı geçerli puan bildirmedi."
+                score.declaredScale == 5 -> "5 üzerinden gelen puan, karşılaştırma için 10 üzerinden gösteriliyor."
+                score.declaredScale == null -> "Ölçek bildirilmedi; filtre için 10 üzerinden kabul edildi."
+                else -> "Sağlayıcının gönderdiği puan"
+            }
             plot.text = info.plot.take(5000).ifBlank {
                 if (pending) "Konu yükleniyor…" else "Sağlayıcı konu açıklaması göndermedi."
             }
@@ -1476,6 +1485,7 @@ class MainActivity : AppCompatActivity() {
                 if (source != profile) return@launch
                 movieInfoCache[media.id] = SystemClock.elapsedRealtime() to info
                 detailsRevision++
+                adapter?.notifyDataSetChanged()
                 if (movieInfoDialog === dialog && dialog.isShowing) display(info, false)
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) {
