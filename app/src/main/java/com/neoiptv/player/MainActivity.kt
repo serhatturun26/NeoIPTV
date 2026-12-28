@@ -61,7 +61,7 @@ private val GREEN = Color.rgb(83,213,169)
 private enum class Page(val label: String, val glyph: String) {
     HOME("Ana sayfa", "⌂"), LIVE("Canlı TV", "▣"), MOVIES("Filmler", "▶"),
     SERIES("Diziler", "▤"), FAVORITES("Favoriler", "★"), CONTINUE("Devam et", "▷"), RECENT("Son izlenen", "◷"),
-    GUIDE("TV Rehberi", "▦"), PROFILES("Hesaplar", "⚙"), SETTINGS("Ayarlar", "⚙")
+    GUIDE("TV Rehberi", "▦"), PROFILES("Hesaplar", "▤"), SETTINGS("Ayarlar", "⚙")
 }
 
 @UnstableApi
@@ -112,6 +112,17 @@ class MainActivity : AppCompatActivity() {
     private var page = Page.HOME
     private var series: Media? = null
     private var episodes = emptyList<Media>()
+    // Keep the open library page when visiting settings from the header.
+    private data class SettingsOrigin(
+        val page: Page,
+        val series: Media?,
+        val query: String,
+        val category: String,
+        val sort: LibrarySort,
+        val kind: LibraryKind,
+        val minimumImdb: Double
+    )
+    private var settingsOrigin: SettingsOrigin? = null
     // Downloads are owned by the active account, not by individual screens.
     private val catalogJobs = mutableMapOf<Kind, Job>()
     private val catalogErrors = mutableMapOf<Kind, String>()
@@ -260,17 +271,46 @@ class MainActivity : AppCompatActivity() {
         window.statusBarColor = BG
         window.navigationBarColor = BG
         root = col().apply { setBackgroundColor(BG) }
-        val header = row().apply { setPadding(dp(16), dp(12), dp(16), dp(8)) }
-        val brand = txt("NEO", 25, WHITE, true)
-        header.addView(brand)
-        header.addView(txt(" IPTV", 25, LAVENDER, true))
-        header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        val account = button(source?.name ?: "+ Hesap ekle") { go(Page.PROFILES) }.apply {
+        val compact = !isTv && resources.configuration.screenWidthDp < 360
+        val header = row().apply {
+            val horizontal = dp(if (compact) 10 else 16)
+            setPadding(horizontal, dp(12), horizontal, dp(8))
+        }
+        val brandSize = if (compact) 20 else 25
+        header.addView(txt("NEO", brandSize, WHITE, true))
+        header.addView(txt(" IPTV", brandSize, LAVENDER, true))
+        val account = button(source?.name ?: if (compact) "+ Hesap" else "+ Hesap ekle") {
+            go(Page.PROFILES)
+        }.apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             maxWidth = dp(if (isTv) 225 else 155)
+            minHeight = dp(if (isTv) 52 else 48)
+            setPadding(dp(if (compact) 6 else 10), dp(8),
+                dp(if (compact) 6 else 10), dp(8))
+            contentDescription = "Yayın hesapları, " + (source?.name ?: "Hesap ekle")
         }
-        header.addView(account)
+        if (isTv) {
+            header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            header.addView(account, LinearLayout.LayoutParams(-2, -2).apply {
+                marginEnd = dp(8)
+            })
+        } else {
+            header.addView(account, LinearLayout.LayoutParams(0, -2, 1f).apply {
+                marginStart = dp(if (compact) 6 else 10)
+                marginEnd = dp(6)
+            })
+        }
+        // A clearly labelled action is always visible, not buried in the home page.
+        val settingsButton = button("⚙ Ayarlar", true) { go(Page.SETTINGS) }.apply {
+            minHeight = dp(if (isTv) 52 else 48)
+            setPadding(dp(if (compact) 8 else 12), dp(8),
+                dp(if (compact) 8 else 12), dp(8))
+            maxLines = 1
+            contentDescription = "Uygulama ayarları"
+            isSelected = page == Page.SETTINGS
+        }
+        header.addView(settingsButton, LinearLayout.LayoutParams(-2, -2))
         add(root, header)
         val content = LinearLayout(this).apply { orientation = if (isTv) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL }
         if (isTv) {
@@ -278,7 +318,9 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 setBackgroundColor(BG)
             }
-            Page.entries.forEach { p ->
+            val destinations = listOf(Page.HOME, Page.SETTINGS) +
+                Page.entries.filter { it != Page.HOME && it != Page.SETTINGS }
+            destinations.forEach { p ->
                 val b = button("${p.glyph}  ${p.label}", p == page) { go(p) }
                 b.gravity = Gravity.CENTER_VERTICAL
                 add(side, b, bottom = 7)
@@ -423,10 +465,9 @@ class MainActivity : AppCompatActivity() {
         }
         val tools = row()
         weighted(tools, button("▦  TV Rehberi") { go(Page.GUIDE) })
-        weighted(tools, button("⚙  Hesaplar") { go(Page.PROFILES) }, 0)
+        weighted(tools, button("▤  Hesaplar") { go(Page.PROFILES) }, 0)
         add(inner, tools, bottom = 8)
-        add(inner, button("▷  İzlemeye devam et") { go(Page.CONTINUE) }, bottom = 8)
-        add(inner, button("⚙  Uygulama ayarları") { go(Page.SETTINGS) }, bottom = 12)
+        add(inner, button("▷  İzlemeye devam et") { go(Page.CONTINUE) }, bottom = 12)
         val categories = visibleMedia(cache[Kind.LIVE].orEmpty()).asSequence()
             .map { it.category }.distinct().take(8).toList()
         if (categories.isNotEmpty()) {
@@ -469,11 +510,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun go(target: Page) {
+        if (target == Page.SETTINGS) {
+            if (page == Page.SETTINGS) return
+            settingsOrigin = SettingsOrigin(page, series, query, category,
+                librarySort, libraryKind, minimumImdb)
+        } else {
+            settingsOrigin = null
+        }
         launchLastChannel = false
         page = target; series = null; episodes = emptyList(); query = ""; category = "Tümü"; notice = ""
         resetLibraryFilters()
         val kind = visibleCatalogKind()
         if (kind != null && source != null && !cache.containsKey(kind)) fetch(kind)
+        else render()
+    }
+
+    private fun closeSettings() {
+        val previous = settingsOrigin
+        settingsOrigin = null
+        if (previous == null) { go(Page.HOME); return }
+        page = previous.page
+        series = previous.series
+        episodes = series?.let { episodeCache[it.id] }.orEmpty()
+        query = previous.query
+        category = previous.category
+        librarySort = previous.sort
+        libraryKind = previous.kind
+        minimumImdb = previous.minimumImdb
+        notice = ""
+        val openedSeries = series
+        val kind = visibleCatalogKind()
+        if (openedSeries != null) fetchEpisodes(openedSeries)
+        else if (kind != null && source != null && !cache.containsKey(kind)) fetch(kind)
         else render()
     }
 
@@ -970,8 +1038,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun settingsPage() {
         val inner = scrollBody()
-        line(inner, "Ayarlar", if (isTv) 27 else 23)
-        gap(inner, 12)
+        val heading = row()
+        heading.addView(txt("Ayarlar", if (isTv) 27 else 23, WHITE, true),
+            LinearLayout.LayoutParams(0, -2, 1f))
+        heading.addView(button("‹ Geri") { closeSettings() })
+        add(inner, heading, bottom = 12)
         fun option(label: String, value: String, detail: String = "", action: () -> Unit) {
             val card = col().apply {
                 setPadding(dp(14), dp(12), dp(14), dp(12))
@@ -1051,7 +1122,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 3.2", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 3.5", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -2664,6 +2735,7 @@ class MainActivity : AppCompatActivity() {
             channelPanel != null -> closeChannelPanel()
             playing != null && controlsHidden -> showControls()
             playing != null -> closePlayer()
+            page == Page.SETTINGS -> closeSettings()
             series != null -> go(Page.SERIES)
             page != Page.HOME -> go(Page.HOME)
             else -> super.onBackPressed()
