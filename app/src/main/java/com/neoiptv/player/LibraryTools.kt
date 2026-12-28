@@ -17,6 +17,22 @@ enum class LibrarySort(val label: String) {
     SCORE_DESC("Puan yüksekten düşüğe")
 }
 
+// Only a year explicitly supplied by the provider or present in the title is used.
+enum class LibraryYear(val label: String, val from: Int?, val to: Int?) {
+    ALL("Tüm yıllar", null, null),
+    RECENT("2020 ve sonrası", 2020, 2099),
+    Y2010("2010–2019", 2010, 2019),
+    Y2000("2000–2009", 2000, 2009),
+    CLASSIC("1999 ve öncesi", 1800, 1999),
+    UNKNOWN("Yılı bilinmeyen", null, null);
+
+    fun matches(year: Int?): Boolean = when (this) {
+        ALL -> true
+        UNKNOWN -> year == null
+        else -> year != null && year >= (from ?: 1800) && year <= (to ?: 2099)
+    }
+}
+
 enum class LibraryKind(val label: String) {
     ALL("Tümü"), LIVE("Canlı TV"), MOVIE("Film"), SERIES("Dizi");
 
@@ -31,6 +47,8 @@ enum class LibraryKind(val label: String) {
 private val marks = Regex("\\p{M}+")
 private val separators = Regex("[^\\p{L}\\p{N}]+")
 private val scoreQuery = Regex("""(?i)(?:^|\s)puan\s*:\s*(\d+(?:[.,]\d+)?)\+?(?=\s|$)""")
+
+private val yearQuery = Regex("""(?iu)(?:^|\s)(?:yıl|yil|year)\s*:\s*(\d{4})(?:\s*[-–]\s*(\d{4}))?(?=\s|$)""")
 
 fun searchKey(value: String): String =
     Normalizer.normalize(value.lowercase(Locale.ROOT), Normalizer.Form.NFD)
@@ -117,14 +135,24 @@ class LibraryIndex private constructor(private val rows: List<SearchRow>) {
         category: String,
         sort: LibrarySort,
         kind: LibraryKind,
-        minProviderScore: Double
+        minProviderScore: Double,
+        yearFilter: LibraryYear = LibraryYear.ALL
     ): List<Media> {
         // Optional typed filter, e.g. "aksiyon puan:8" means score >= 8.
         var minimum = minProviderScore
-        val plainQuery = scoreQuery.replace(query) { match ->
+        val withoutScore = scoreQuery.replace(query) { match ->
             val value = match.groupValues[1].replace(',', '.').toDoubleOrNull()
             if (value != null && value.isFinite() && value in 0.0..10.0) {
                 minimum = maxOf(minimum, value)
+                " "
+            } else match.value
+        }
+        val requestedYears = mutableListOf<IntRange>()
+        val plainQuery = yearQuery.replace(withoutScore) { match ->
+            val start = match.groupValues[1].toIntOrNull()
+            val end = match.groupValues[2].toIntOrNull() ?: start
+            if (start != null && end != null && start in 1800..2099 && end in start..2099) {
+                requestedYears.add(start..end)
                 " "
             } else match.value
         }
@@ -135,6 +163,8 @@ class LibraryIndex private constructor(private val rows: List<SearchRow>) {
             if ((category == "Tümü" || row.media.category == category) &&
                 kind.matches(row.media.kind) &&
                 (minimum <= 0 || (row.providerScore ?: -1.0) >= minimum) &&
+                (yearFilter == LibraryYear.ALL || (row.media.kind != Kind.LIVE && yearFilter.matches(row.year))) &&
+                (requestedYears.isEmpty() || row.year?.let { year -> requestedYears.all { year in it } } == true) &&
                 tokens.all { row.text.contains(it) }) {
                 matches.add(row)
             }
@@ -172,10 +202,17 @@ data class WatchEntry(
         (position.toDouble() / duration * 100).toInt().coerceIn(0, 100)
         else null
 
+    private fun minutesText(ms: Long): String {
+        val safe = ms.coerceAtLeast(0L)
+        val minutes = safe / 60_000L + if (safe % 60_000L > 0L) 1L else 0L
+        return if (minutes >= 60) "${minutes / 60} sa ${minutes % 60} dk" else "$minutes dk"
+    }
+
+    fun remainingLabel(): String? = if (duration > 0L && position < duration)
+        "${minutesText(duration - position)} kaldı" else null
+
     fun label(): String {
-        val minutes = position / 60_000
-        val time = if (minutes >= 60) "${minutes / 60} sa ${minutes % 60} dk"
-            else "$minutes dk"
+        val time = minutesText(position)
         return percent()?.let { "$time izlendi • %$it" } ?: "$time izlendi"
     }
 
