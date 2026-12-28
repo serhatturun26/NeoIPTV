@@ -49,6 +49,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -136,6 +138,18 @@ class MainActivity : AppCompatActivity() {
     private var librarySort = LibrarySort.PROVIDER
     private var libraryKind = LibraryKind.ALL
     private var minimumProviderScore = 0.0
+    private var libraryYear = LibraryYear.ALL
+    private data class BrowseFilters(
+        val query: String = "", val category: String = "Tümü",
+        val sort: LibrarySort = LibrarySort.PROVIDER, val kind: LibraryKind = LibraryKind.ALL,
+        val score: Double = 0.0, val year: LibraryYear = LibraryYear.ALL
+    )
+    private data class BrowseMemory(val filters: BrowseFilters, val itemId: String? = null,
+                                    val position: Int = 0, val gridFocused: Boolean = false)
+    private val browseMemory = linkedMapOf<String, BrowseMemory>()
+    private var gridBrowseKey: String? = null
+    private var gridBrowseFilters: BrowseFilters? = null
+    private var seriesOrigin: Page? = null
     private var positionPlayable = false
     private var lastPositionSave = 0L
     private var source: Source? = null
@@ -152,11 +166,8 @@ class MainActivity : AppCompatActivity() {
     private data class SettingsOrigin(
         val page: Page,
         val series: Media?,
-        val query: String,
-        val category: String,
-        val sort: LibrarySort,
-        val kind: LibraryKind,
-        val minimumProviderScore: Double
+        val filters: BrowseFilters,
+        val seriesOrigin: Page?
     )
     private var settingsOrigin: SettingsOrigin? = null
     // Downloads are owned by the active account, not by individual screens.
@@ -171,6 +182,9 @@ class MainActivity : AppCompatActivity() {
         val index: LibraryIndex
     )
     private val searchIndexes = linkedMapOf<String, CachedIndex>()
+    private data class PendingIndex(val snapshot: List<Media>, val revision: Long,
+                                    val task: Deferred<LibraryIndex>)
+    private val pendingSearchIndexes = linkedMapOf<String, PendingIndex>()
     private var detailsRevision = 0L
     private var generation = 0L
     private var busy = false
@@ -409,6 +423,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun render() {
         if (playing != null || isFinishing || isDestroyed) return
+        rememberBrowse()
         val sameHome = page == Page.HOME && renderedPage == Page.HOME && renderedGeneration == generation
         val oldY = if (sameHome) homeScroll?.scrollY ?: 0 else 0
         val focusKey = if (sameHome && isTv) (currentFocus?.tag as? String)?.takeIf { it.startsWith("focus:") } else null
@@ -417,6 +432,7 @@ class MainActivity : AppCompatActivity() {
         catalogSearchJob?.cancel()
         syncVisibleStatus()
         catalogGrid = null; adapter = null; navSelected = null
+        gridBrowseKey = null; gridBrowseFilters = null
         window.statusBarColor = BG
         window.navigationBarColor = BG
         root = col().apply { setBackgroundColor(BG) }
@@ -822,20 +838,64 @@ class MainActivity : AppCompatActivity() {
         job.start()
     }
 
+    private fun browseKey(): String? = when {
+        series != null -> "episode:${series!!.id}"
+        page in listOf(Page.HOME, Page.PROFILES, Page.SETTINGS) -> null
+        else -> page.name
+    }
+
+    private fun currentBrowseFilters() = BrowseFilters(query, category, librarySort,
+        libraryKind, minimumProviderScore, libraryYear)
+
+    private fun applyBrowseFilters(filters: BrowseFilters) {
+        query = filters.query; category = filters.category; librarySort = filters.sort
+        libraryKind = filters.kind; minimumProviderScore = filters.score; libraryYear = filters.year
+    }
+
+    private fun putBrowse(key: String, memory: BrowseMemory) {
+        browseMemory.remove(key)
+        browseMemory[key] = memory
+        while (browseMemory.size > 28) browseMemory.keys.firstOrNull()?.let { browseMemory.remove(it) }
+    }
+
+    private fun rememberBrowse() {
+        val key = browseKey() ?: return
+        val filters = currentBrowseFilters()
+        val previous = browseMemory[key]
+        val grid = catalogGrid
+        val items = adapter
+        if (gridBrowseKey == key && gridBrowseFilters == filters && grid != null &&
+            grid.isAttachedToWindow && grid.childCount > 0 && items != null && items.getCount() > 0) {
+            val focused = isTv && grid.hasFocus()
+            val position = (if (focused && grid.selectedItemPosition >= 0) grid.selectedItemPosition
+                else grid.firstVisiblePosition).coerceIn(0, items.getCount() - 1)
+            putBrowse(key, BrowseMemory(filters, items.getItem(position).id, position, focused))
+        } else if (previous?.filters != filters) putBrowse(key, BrowseMemory(filters))
+    }
+
+    private fun restoreBrowse() {
+        applyBrowseFilters(browseKey()?.let { browseMemory[it]?.filters } ?: BrowseFilters())
+    }
+
     private fun go(target: Page) {
+        if (target == Page.SETTINGS && page == Page.SETTINGS) return
+        rememberBrowse()
         if (target == Page.SETTINGS) {
-            if (page == Page.SETTINGS) return
-            settingsOrigin = SettingsOrigin(page, series, query, category,
-                librarySort, libraryKind, minimumProviderScore)
+            settingsOrigin = SettingsOrigin(page, series, currentBrowseFilters(), seriesOrigin)
         } else {
-            settingsOrigin = null
+            settingsOrigin = null; seriesOrigin = null
         }
         launchLastChannel = false
-        page = target; series = null; episodes = emptyList(); query = ""; category = "Tümü"; notice = ""
-        resetLibraryFilters()
+        page = target; series = null; episodes = emptyList(); notice = ""
+        restoreBrowse()
         val kind = visibleCatalogKind()
         if (kind != null && source != null) fetch(kind)
         else render()
+    }
+
+    private fun closeSeries() {
+        val destination = seriesOrigin ?: Page.SERIES
+        go(destination)
     }
 
     private fun closeSettings() {
@@ -844,12 +904,9 @@ class MainActivity : AppCompatActivity() {
         if (previous == null) { go(Page.HOME); return }
         page = previous.page
         series = previous.series
+        seriesOrigin = previous.seriesOrigin
         episodes = series?.let { episodeCache[it.id] }.orEmpty()
-        query = previous.query
-        category = previous.category
-        librarySort = previous.sort
-        libraryKind = previous.kind
-        minimumProviderScore = previous.minimumProviderScore
+        applyBrowseFilters(previous.filters)
         notice = ""
         val openedSeries = series
         val kind = visibleCatalogKind()
@@ -924,6 +981,9 @@ class MainActivity : AppCompatActivity() {
         catalogSavedAt.clear(); catalogAttempts.clear(); diskChecked.clear()
         episodeJobs.clear(); episodeErrors.clear(); episodeCache.clear()
         searchIndexes.clear()
+        pendingSearchIndexes.values.forEach { it.task.cancel() }; pendingSearchIndexes.clear()
+        browseMemory.clear(); gridBrowseKey = null; gridBrowseFilters = null; seriesOrigin = null
+        settingsOrigin = null; resetLibraryFilters()
         cache.clear(); liveIndex = emptyMap()
         movieInfoJob?.cancel(); movieInfoCache.clear()
         detailsRevision++
@@ -932,9 +992,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resetLibraryFilters() {
-        librarySort = LibrarySort.PROVIDER
-        libraryKind = LibraryKind.ALL
-        minimumProviderScore = 0.0
+        applyBrowseFilters(BrowseFilters())
+    }
+
+    private fun invalidateSearchIndex(key: String) {
+        searchIndexes.remove(key)
+        pendingSearchIndexes.remove(key)?.task?.cancel()
+    }
+
+    private suspend fun libraryIndex(key: String, snapshot: List<Media>, revision: Long,
+                                     details: Map<String, MovieInfo>, session: Long): LibraryIndex {
+        val saved = searchIndexes[key]
+        if (saved != null && saved.snapshot === snapshot && saved.revision == revision) return saved.index
+        val oldPending = pendingSearchIndexes[key]
+        val pending = if (oldPending != null && oldPending.snapshot === snapshot && oldPending.revision == revision &&
+            !oldPending.task.isCancelled) oldPending else {
+            invalidateSearchIndex(key)
+            while (pendingSearchIndexes.size >= 2) {
+                pendingSearchIndexes.keys.firstOrNull()?.let { pendingSearchIndexes.remove(it)?.task?.cancel() }
+            }
+            // Account-scoped, not owned by one keystroke; editing the query will reuse it.
+            PendingIndex(snapshot, revision, lifecycleScope.async(Dispatchers.Default) {
+                LibraryIndex.build(snapshot, details)
+            }).also { pendingSearchIndexes[key] = it }
+        }
+        val ready = pending.task.await()
+        if (generation == session && pendingSearchIndexes[key] === pending) {
+            pendingSearchIndexes.remove(key)
+            searchIndexes.remove(key)
+            if (searchIndexes.size >= 3) searchIndexes.keys.firstOrNull()?.let { searchIndexes.remove(it) }
+            searchIndexes[key] = CachedIndex(snapshot, revision, ready)
+        }
+        return ready
     }
 
     private fun watchBar(): ProgressBar =
@@ -1004,7 +1093,7 @@ class MainActivity : AppCompatActivity() {
             header.addView(button(if (savedFavorites.containsKey(series!!.id)) "★" else "☆") { series?.let { toggleFavorite(it) } })
             header.addView(button("↻") { series?.let { fetchEpisodes(it, true) } }
                 .apply { contentDescription = "Dizi bölümlerini yenile" })
-            header.addView(button("Geri") { go(Page.SERIES) })
+            header.addView(button("Geri") { closeSeries() })
         } else if (pageKind() != null && source != null) header.addView(button("Yenile") { fetch(pageKind()!!, true) })
         add(body, header, bottom = 8)
         if (source == null) {
@@ -1038,7 +1127,8 @@ class MainActivity : AppCompatActivity() {
         if (page == Page.GUIDE) add(body, txt("Program listesini görmek için bir kanal seç.", 13, MUTED), bottom = 8)
         val filterRow = row()
         val search = EditText(this).apply {
-            hint = if (page == Page.MOVIES || page == Page.SERIES) "İçerik veya puan:8 ara…" else "İçerik ara…"
+            hint = if (page == Page.MOVIES || page == Page.SERIES) "Ad, oyuncu, puan, yıl…" else "İçerik ara…"
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
             setText(query); setSingleLine(true)
             setTextColor(WHITE); setHintTextColor(MUTED); textSize = 14f
             background = selector(PANEL)
@@ -1054,20 +1144,33 @@ class MainActivity : AppCompatActivity() {
             maxWidth = dp(if (isTv) 260 else 130); maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
+        filterRow.addView(button("×") { search.setText("") }.apply {
+            minWidth = dp(36); setPadding(dp(8), dp(6), dp(8), dp(6)); contentDescription = "Aramayı temizle"
+        }, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(5) })
         filterRow.addView(categoryButton)
         add(body, filterRow, bottom = 7)
         val filters = row()
+        val compactFilters = isTv || resources.configuration.screenHeightDp < 440
         val hasVod = snapshot.any { it.kind != Kind.LIVE }
+        val sortLabel = if (!compactFilters) librarySort.label else when (librarySort) {
+            LibrarySort.PROVIDER -> "Sırala"
+            LibrarySort.NAME_ASC -> "A–Z"
+            LibrarySort.NAME_DESC -> "Z–A"
+            LibrarySort.YEAR_NEWEST -> "En yeni"
+            LibrarySort.YEAR_OLDEST -> "En eski"
+            LibrarySort.SCORE_DESC -> "Puan ↓"
+        }
         val sortOptions = if (hasVod) LibrarySort.entries else
             listOf(LibrarySort.PROVIDER, LibrarySort.NAME_ASC, LibrarySort.NAME_DESC)
-        weighted(filters, button("↕  " + librarySort.label) {
+        weighted(filters, button("↕  $sortLabel") {
             AlertDialog.Builder(this).setTitle("Sıralama")
                 .setSingleChoiceItems(sortOptions.map { it.label }.toTypedArray(),
                     sortOptions.indexOf(librarySort)) { dialog, i ->
                     librarySort = sortOptions[i]; dialog.dismiss(); render()
                 }.setNegativeButton("Kapat", null).show()
         }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
-        if (hasVod) weighted(filters, button(if (minimumProviderScore > 0) "Puan ≥ ${minimumProviderScore.toInt()}/10" else "Sağlayıcı puanı ▾") {
+        if (hasVod) weighted(filters, button(if (minimumProviderScore > 0) "Puan ≥ ${minimumProviderScore.toInt()}/10"
+            else if (compactFilters) "Puan ▾" else "Sağlayıcı puanı ▾") {
             val scores = listOf(0.0, 5.0, 6.0, 7.0, 8.0, 9.0)
             val labels = scores.map { if (it == 0.0) "Tüm içerikler" else "${it.toInt()} / 10 ve üzeri" }
             AlertDialog.Builder(this).setTitle("Sağlayıcı puanı (10 üzerinden)")
@@ -1077,14 +1180,40 @@ class MainActivity : AppCompatActivity() {
         }.apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-        }, 0)
-        add(body, filters, bottom = 6)
+        }, if (compactFilters) 6 else 0)
+        if (hasVod) {
+            val options = if (compactFilters) filters else row()
+            val yearLabel = if (!compactFilters) {
+                if (libraryYear == LibraryYear.ALL) "Yıl ▾" else libraryYear.label
+            } else when (libraryYear) {
+                LibraryYear.ALL -> "Yıl ▾"
+                LibraryYear.RECENT -> "2020+"
+                LibraryYear.Y2010 -> "2010–19"
+                LibraryYear.Y2000 -> "2000–09"
+                LibraryYear.CLASSIC -> "≤1999"
+                LibraryYear.UNKNOWN -> "Bilinmiyor"
+            }
+            weighted(options, button(yearLabel) {
+                val years = LibraryYear.entries
+                AlertDialog.Builder(this).setTitle("Yayın yılı")
+                    .setSingleChoiceItems(years.map { it.label }.toTypedArray(), years.indexOf(libraryYear)) { dialog, index ->
+                        libraryYear = years[index]; dialog.dismiss(); render()
+                    }.setNegativeButton("Kapat", null).show()
+            }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+            weighted(options, button(if (compactFilters) "Sıfırla" else "Filtreleri temizle") {
+                resetLibraryFilters(); render()
+            }.apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }, 0)
+            if (!compactFilters) {
+                add(body, filters, bottom = 6)
+                add(body, options, bottom = 6)
+            } else add(body, filters, bottom = 6)
+        } else add(body, filters, bottom = 6)
         if (page in listOf(Page.FAVORITES, Page.RECENT, Page.CONTINUE)) {
             val types = LibraryKind.entries.filter { page != Page.CONTINUE || it != LibraryKind.LIVE }
             val typeRow = row()
             types.forEach { type ->
                 weighted(typeRow, button(type.label, type == libraryKind) {
-                    libraryKind = type; minimumProviderScore = 0.0; render()
+                    libraryKind = type; minimumProviderScore = 0.0; libraryYear = LibraryYear.ALL; render()
                 }.apply { maxLines = 1 })
             }
             add(body, typeRow, bottom = 6)
@@ -1117,6 +1246,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         catalogGrid = grid
+        gridBrowseKey = browseKey()
         val items = MediaAdapter()
         adapter = items
         grid.adapter = items
@@ -1125,62 +1255,87 @@ class MainActivity : AppCompatActivity() {
         val session = generation
         fun refresh(immediate: Boolean = false) {
             catalogSearchJob?.cancel()
-            val q = query
-            val cat = category
-            val sort = librarySort
-            val kind = libraryKind
-            val rating = minimumProviderScore
+            val filters = currentBrowseFilters()
+            val q = filters.query
+            val cat = filters.category
+            val sort = filters.sort
+            val kind = filters.kind
+            val rating = filters.score
+            val year = filters.year
             fun show(result: List<Media>) {
-                if (adapter !== items || playing != null || session != generation) return
+                if (adapter !== items || playing != null || session != generation || filters != currentBrowseFilters()) return
+                val previous = gridBrowseKey?.let { browseMemory[it] }?.takeIf { it.filters == filters }
                 items.replace(result)
-                count.text = if (result.isEmpty()) {
-                    if (rating > 0) "Bu puan aralığında içerik bulunamadı."
-                    else "Sonuç bulunamadı"
-                } else "${result.size} / ${snapshot.size} içerik"
+                grid.isEnabled = true
+                gridBrowseFilters = filters
+                count.text = if (result.isEmpty()) "Sonuç bulunamadı • filtreleri değiştirebilirsin."
+                    else "${result.size} / ${snapshot.size} içerik"
+                if (result.isNotEmpty()) {
+                    val found = previous?.itemId?.let { id -> result.indexOfFirst { it.id == id } } ?: -1
+                    val position = if (found >= 0) found else (previous?.position ?: 0).coerceIn(0, result.lastIndex)
+                    grid.setSelection(position)
+                    if (previous?.gridFocused == true && isTv) grid.requestFocus()
+                }
             }
 
-            // Opening an already loaded screen does not need a search index.
-            if (q.isBlank() && sort == LibrarySort.PROVIDER && rating <= 0.0) {
-                val result = if (cat == "Tümü" && kind == LibraryKind.ALL) snapshot
-                    else snapshot.filter {
-                        (cat == "Tümü" || it.category == cat) && kind.matches(it.kind)
+            if (q.isBlank() && sort == LibrarySort.PROVIDER && rating <= 0.0 && year == LibraryYear.ALL) {
+                if (cat == "Tümü" && kind == LibraryKind.ALL) { show(snapshot); return }
+                if (snapshot.size <= 3000) {
+                    show(snapshot.filter { (cat == "Tümü" || it.category == cat) && kind.matches(it.kind) })
+                } else {
+                    count.text = "Filtreleniyor…"
+                    grid.isEnabled = false
+                    catalogSearchJob = lifecycleScope.launch {
+                        val result = withContext(Dispatchers.Default) {
+                            snapshot.filter { (cat == "Tümü" || it.category == cat) && kind.matches(it.kind) }
+                        }
+                        show(result)
                     }
-                show(result)
+                }
                 return
             }
 
             count.text = "Aranıyor…"
+            grid.isEnabled = false
             val revision = detailsRevision
             val details = movieInfoCache.mapValues { it.value.second }
             catalogSearchJob = lifecycleScope.launch {
-                if (!immediate) delay(220)
-                val saved = searchIndexes[indexKey]
-                val ready = if (saved != null && saved.snapshot === snapshot && saved.revision == revision) {
-                    saved.index
-                } else {
-                    val fresh = withContext(Dispatchers.Default) {
-                        LibraryIndex.build(snapshot, details)
+                try {
+                    if (!immediate) delay(180)
+                    val ready = libraryIndex(indexKey, snapshot, revision, details, session)
+                    val result = withContext(Dispatchers.Default) {
+                        ready.search(q, cat, sort, kind, rating, year)
                     }
-                    if (session != generation) return@launch
-                    // Keep at most three large search indexes in RAM.
-                    searchIndexes.remove(indexKey)
-                    if (searchIndexes.size >= 3) {
-                        searchIndexes.keys.firstOrNull()?.let { searchIndexes.remove(it) }
+                    show(result)
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) {
+                    if (adapter === items && session == generation && filters == currentBrowseFilters()) {
+                        items.replace(emptyList()); grid.isEnabled = true
+                        gridBrowseFilters = filters
+                        count.text = "Arama hazırlanamadı. Tekrar dene."
                     }
-                    searchIndexes[indexKey] = CachedIndex(snapshot, revision, fresh)
-                    fresh
                 }
-                val result = withContext(Dispatchers.Default) {
-                    ready.search(q, cat, sort, kind, rating)
-                }
-                show(result)
             }
         }
         search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { query = s.toString(); refresh() }
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                query = s.toString()
+                gridBrowseKey?.let { putBrowse(it, BrowseMemory(currentBrowseFilters())) }
+                refresh()
+            }
             override fun afterTextChanged(s: Editable?) {}
         })
+        search.setOnEditorActionListener { view, action, _ ->
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                val keyboard = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                keyboard.hideSoftInputFromWindow(view.windowToken, 0)
+                rememberBrowse()
+                refresh(true)
+                if (isTv) grid.requestFocus()
+                true
+            } else false
+        }
         refresh(true)
     }
 
@@ -1216,7 +1371,7 @@ class MainActivity : AppCompatActivity() {
             val score = ProviderScore.parse(info?.providerRating)?.let { "★ ${it.normalizedText()}/10" }
             val year = info?.year?.takeIf { it.isNotBlank() }
                 ?: MovieInfo.titleYear(media.title).takeIf { it.isNotBlank() }
-            (card.getChildAt(2) as TextView).text = entry?.label()
+            (card.getChildAt(2) as TextView).text = entry?.remainingLabel() ?: entry?.label()
                 ?: listOfNotNull(if (isPoster) year else null, score, media.category).joinToString(" • ")
             val bar = card.getChildAt(3) as ProgressBar
             val percent = entry?.percent()
@@ -1242,7 +1397,7 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.1").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.2").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -1306,7 +1461,7 @@ class MainActivity : AppCompatActivity() {
         cache.putAll(prepared.lists)
         if (prepared.live != null) liveIndex = prepared.live
         catalogSavedAt[key] = prepared.snapshot.savedAt
-        prepared.lists.keys.forEach { searchIndexes.remove(it.name) }
+        prepared.lists.keys.forEach { invalidateSearchIndex(it.name) }
     }
 
     private fun resumeLastLiveIfNeeded(key: Kind) {
@@ -1417,11 +1572,11 @@ class MainActivity : AppCompatActivity() {
                 if (episodeCache.size >= 20) {
                     episodeCache.keys.firstOrNull { it != series?.id }?.let { oldest ->
                         episodeCache.remove(oldest)
-                        searchIndexes.remove(oldest)
+                        invalidateSearchIndex(oldest)
                     }
                 }
                 episodeCache[id] = list
-                searchIndexes.remove(id)
+                invalidateSearchIndex(id)
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) {
                 if (token == generation && source == selected) {
@@ -1541,7 +1696,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.1", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.2", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -1710,17 +1865,19 @@ class MainActivity : AppCompatActivity() {
         add(details, status)
         add(content, details, bottom = 10)
 
-        val position = prefs.getLong("position:${media.id}", 0)
-        if (media.kind != Kind.SERIES && position > 30000L) {
-            add(content, txt("Son izleme konumu: ${playbackTime(position)}", 13, GREEN, true))
+        val entry = watchEntries[media.id]?.takeIf { it.resumable() }
+        val position = if (media.url.isNotBlank()) resumePosition(media) else 0L
+        if (position > 0L) {
+            val progress = cardProgress(entry, position)
+            add(content, progress, bottom = 8)
         }
 
         val actions = row()
         weighted(actions, button(
-            if (media.kind == Kind.SERIES) "Bölümler" else "▶ İzle", true
+            if (media.kind == Kind.SERIES) "Bölümler" else if (position > 0L) "▶ Devam et" else "▶ İzle", true
         ) {
             dialog.dismiss()
-            openMedia(media)
+            if (position > 0L && media.url.isNotBlank()) startPlayer(media, position) else openMedia(media)
         })
         weighted(actions, button(
             if (savedFavorites.containsKey(media.id)) "★ Favoriden çıkar" else "☆ Favori"
@@ -1729,6 +1886,10 @@ class MainActivity : AppCompatActivity() {
             toggleFavorite(media)
         }, 0)
         add(frame, actions)
+        if (position > 0L && media.url.isNotBlank()) {
+            gap(frame, 6)
+            add(frame, button("↻ Baştan izle") { dialog.dismiss(); startPlayer(media, 0L) })
+        }
 
         fun display(info: MovieInfo, pending: Boolean) {
             title.text = info.title.ifBlank { media.title }
@@ -2388,6 +2549,21 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun resumePosition(media: Media): Long {
+        if (media.kind !in listOf(Kind.MOVIE, Kind.EPISODE)) return 0L
+        return watchEntries[media.id]?.takeIf { it.resumable() }?.position
+            ?: prefs.getLong("position:${media.id}", 0L).takeIf { it >= 30_000L } ?: 0L
+    }
+
+    private fun cardProgress(entry: WatchEntry?, position: Long): View = col().apply {
+        background = shape(PANEL2, 12)
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+        val title = if (entry != null) entry.label() else "Son izleme: ${playbackTime(position)}"
+        add(this, txt(title, 14, WHITE, true), bottom = 4)
+        entry?.percent()?.let { percent -> add(this, watchBar().apply { progress = percent }, -1, dp(6), 4) }
+        entry?.remainingLabel()?.let { add(this, txt(it, 12, LAVENDER)) }
+    }
+
     private fun resumeEntry(media: Media) {
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         val entry = watchEntries[media.id]
@@ -2439,16 +2615,18 @@ class MainActivity : AppCompatActivity() {
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         if (media.kind == Kind.SERIES) {
             if (source == null) return
+            rememberBrowse()
+            if (series == null) seriesOrigin = page
             launchLastChannel = false
             page = Page.SERIES; series = media; episodes = episodeCache[media.id].orEmpty()
-            category = "Tümü"; query = ""; notice = ""; resetLibraryFilters()
+            notice = ""; restoreBrowse()
             fetchEpisodes(media)
         } else if (media.url.isNotBlank()) {
             if (media.kind != Kind.LIVE) {
-                val pos = prefs.getLong("position:${media.id}", 0)
-                if (pos >= 30_000L) {
+                val pos = resumePosition(media)
+                if (pos > 0L) {
                     AlertDialog.Builder(this).setTitle(media.title)
-                        .setItems(arrayOf("Kaldığın yerden devam et", "Baştan izle")) { _, i -> startPlayer(media, if (i == 0) pos else 0) }.show()
+                        .setItems(arrayOf("Kaldığın yerden devam et (${playbackTime(pos)})", "Baştan izle")) { _, i -> startPlayer(media, if (i == 0) pos else 0) }.show()
                     return
                 }
             }
@@ -2820,6 +2998,7 @@ class MainActivity : AppCompatActivity() {
     private fun startPlayer(media: Media, position: Long) {
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
+        rememberBrowse()
         catalogSearchJob?.cancel()
         releasePlayer()
         controlsHidden = false
@@ -3619,7 +3798,7 @@ class MainActivity : AppCompatActivity() {
             playing != null && controlsHidden -> showControls()
             playing != null -> closePlayer()
             page == Page.SETTINGS -> closeSettings()
-            series != null -> go(Page.SERIES)
+            series != null -> closeSeries()
             page != Page.HOME -> go(Page.HOME)
             else -> super.onBackPressed()
         }
