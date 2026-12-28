@@ -23,6 +23,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.ui.PlayerView
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -53,10 +54,14 @@ internal object MultiScreenSession {
 @UnstableApi
 class MultiScreenActivity : AppCompatActivity() {
 
-    private val bg = 0xFF0B1020.toInt()
-    private val panel = 0xFF1A2236.toInt()
-    private val accent = 0xFF7868F5.toInt()
-    private val lavender = 0xFFB9AEFF.toInt()
+    private val settings by lazy {
+        NeoSettings(this)
+    }
+
+    private val bg get() = settings.theme.bg
+    private val panel get() = settings.theme.panel
+    private val accent get() = settings.theme.accent
+    private val lavender get() = settings.theme.highlight
     private val muted = 0xFFAAB5CD.toInt()
     private val green = 0xFF53D5A9.toInt()
 
@@ -72,7 +77,6 @@ class MultiScreenActivity : AppCompatActivity() {
     }
 
     private val screens = List(4) { Screen() }
-
     private var channels: List<Media> = emptyList()
     private var count = 2
     private var active = 0
@@ -80,13 +84,11 @@ class MultiScreenActivity : AppCompatActivity() {
     private var picker: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
-
         super.onCreate(savedInstanceState)
 
         val session = MultiScreenSession.take()
 
         if (session == null) {
-
             Toast.makeText(
                 this,
                 "Çoklu ekranı yeniden aç.",
@@ -133,7 +135,9 @@ class MultiScreenActivity : AppCompatActivity() {
         view.textSize = size.toFloat()
         view.setTextColor(color)
 
-        if (bold) view.typeface = Typeface.DEFAULT_BOLD
+        if (bold) {
+            view.typeface = Typeface.DEFAULT_BOLD
+        }
 
         view.gravity = Gravity.CENTER_VERTICAL
 
@@ -190,7 +194,6 @@ class MultiScreenActivity : AppCompatActivity() {
 
         view.gravity = Gravity.CENTER
         view.minHeight = dp(42)
-
         view.setPadding(dp(10), dp(5), dp(10), dp(5))
 
         view.background = focusBg(
@@ -207,17 +210,21 @@ class MultiScreenActivity : AppCompatActivity() {
         return view
     }
 
-    private fun row(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-    }
+    private fun row(): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
 
-    private fun col(): LinearLayout = LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-    }
+    private fun col(): LinearLayout =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
 
-    private fun addButton(parent: LinearLayout, view: View) {
-
+    private fun addButton(
+        parent: LinearLayout,
+        view: View
+    ) {
         parent.addView(
             view,
             LinearLayout.LayoutParams(-2, -2).apply {
@@ -230,16 +237,14 @@ class MultiScreenActivity : AppCompatActivity() {
 
         window.decorView.systemUiVisibility =
             View.SYSTEM_UI_FLAG_FULLSCREEN or
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
     }
 
     private fun render() {
 
         screens.forEach { screen ->
-
             screen.video?.player = null
-
             screen.video = null
             screen.border = null
             screen.title = null
@@ -250,13 +255,7 @@ class MultiScreenActivity : AppCompatActivity() {
         val root = col()
 
         root.setBackgroundColor(bg)
-
-        root.setPadding(
-            dp(10),
-            dp(8),
-            dp(10),
-            dp(8)
-        )
+        root.setPadding(dp(10), dp(8), dp(10), dp(8))
 
         val bar = row()
 
@@ -274,7 +273,6 @@ class MultiScreenActivity : AppCompatActivity() {
         )
 
         heading.setPadding(dp(10), 0, dp(8), 0)
-
         heading.maxLines = 1
 
         heading.ellipsize =
@@ -311,7 +309,6 @@ class MultiScreenActivity : AppCompatActivity() {
         )
 
         hint.setPadding(dp(2), dp(5), dp(2), dp(7))
-
         root.addView(hint)
 
         val area = col()
@@ -329,18 +326,19 @@ class MultiScreenActivity : AppCompatActivity() {
                 strip.addView(
                     buildTile(index),
                     LinearLayout.LayoutParams(
-                        0,
-                        -1,
-                        1f
+                        0, -1, 1f
                     ).apply {
-                        marginEnd = if (c == 0) dp(6) else 0
+                        marginEnd =
+                            if (c == 0) dp(6) else 0
                     }
                 )
             }
 
             area.addView(
                 strip,
-                LinearLayout.LayoutParams(-1, 0, 1f).apply {
+                LinearLayout.LayoutParams(
+                    -1, 0, 1f
+                ).apply {
                     bottomMargin =
                         if (r < rowCount - 1) dp(6) else 0
                 }
@@ -361,7 +359,6 @@ class MultiScreenActivity : AppCompatActivity() {
     private fun buildTile(index: Int): LinearLayout {
 
         val screen = screens[index]
-
         val tile = col()
 
         tile.setPadding(dp(3), dp(3), dp(3), dp(3))
@@ -402,7 +399,9 @@ class MultiScreenActivity : AppCompatActivity() {
             true
         )
 
-        badge.setPadding(dp(8), dp(5), dp(8), dp(5))
+        badge.setPadding(
+            dp(8), dp(5), dp(8), dp(5)
+        )
 
         badge.background = shape(
             0xC9222B40.toInt(),
@@ -416,12 +415,7 @@ class MultiScreenActivity : AppCompatActivity() {
                 -2,
                 Gravity.TOP or Gravity.START
             ).apply {
-                setMargins(
-                    dp(6),
-                    dp(6),
-                    dp(6),
-                    dp(6)
-                )
+                setMargins(dp(6), dp(6), dp(6), dp(6))
             }
         )
 
@@ -451,7 +445,8 @@ class MultiScreenActivity : AppCompatActivity() {
         val bottom = row()
 
         val name = label(
-            screen.media?.title ?: "Ekran ${index + 1} • boş",
+            screen.media?.title
+                ?: "Ekran ${index + 1} • boş",
             12,
             Color.WHITE,
             true
@@ -517,10 +512,11 @@ class MultiScreenActivity : AppCompatActivity() {
             val screen = screens[index]
 
             screen.player?.volume =
-                if (index == active && index < count)
+                if (index == active && index < count) {
                     1f
-                else
+                } else {
                     0f
+                }
 
             screen.border?.background = shape(
                 if (index == active) accent else panel,
@@ -543,23 +539,17 @@ class MultiScreenActivity : AppCompatActivity() {
         if (newCount == 4) {
 
             AlertDialog.Builder(this)
-
                 .setTitle("4 ekran açılsın mı?")
-
                 .setMessage(
                     "Dört eşzamanlı yayın daha fazla bağlantı ve cihaz kaynağı kullanır. Sağlayıcının izin verdiği bağlantı sayısını aşma."
                 )
-
                 .setNegativeButton("İptal", null)
-
                 .setPositiveButton("4 ekran aç") { _, _ ->
                     applyCount(4)
                 }
-
                 .show()
 
         } else {
-
             applyCount(2)
         }
     }
@@ -577,7 +567,9 @@ class MultiScreenActivity : AppCompatActivity() {
 
         count = newCount
 
-        if (active >= count) active = 0
+        if (active >= count) {
+            active = 0
+        }
 
         if (count > oldCount) {
 
@@ -594,10 +586,9 @@ class MultiScreenActivity : AppCompatActivity() {
                     } == true
                 ) {
 
-                    screens[i].media =
-                        channels.firstOrNull {
-                            it.id !in used
-                        }
+                    screens[i].media = channels.firstOrNull {
+                        it.id !in used
+                    }
                 }
 
                 screens[i].media?.id?.let {
@@ -625,7 +616,6 @@ class MultiScreenActivity : AppCompatActivity() {
         val screen = screens[index]
 
         screen.message = value
-
         screen.state?.text = value
 
         screen.state?.setTextColor(
@@ -638,21 +628,19 @@ class MultiScreenActivity : AppCompatActivity() {
         force: Boolean = false
     ) {
 
-        if (index !in 0 until count || !started) return
+        if (index !in 0 until count || !started) {
+            return
+        }
 
         val screen = screens[index]
 
         val media = screen.media ?: run {
-
             updateState(index, "Kanal seç")
-
             return
         }
 
         if (!force && screen.player != null) {
-
             screen.player?.play()
-
             return
         }
 
@@ -660,10 +648,22 @@ class MultiScreenActivity : AppCompatActivity() {
 
         try {
 
-            val exo = ExoPlayer.Builder(this).build()
+            val buffer = NeoBuffer.FAST
+
+            val loadControl = DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    buffer.minMs,
+                    buffer.maxMs,
+                    buffer.startMs,
+                    buffer.rebufferMs
+                )
+                .build()
+
+            val exo = ExoPlayer.Builder(this)
+                .setLoadControl(loadControl)
+                .build()
 
             screen.player = exo
-
             screen.video?.player = exo
 
             exo.volume =
@@ -671,7 +671,9 @@ class MultiScreenActivity : AppCompatActivity() {
 
             exo.addListener(object : Player.Listener {
 
-                override fun onPlaybackStateChanged(state: Int) {
+                override fun onPlaybackStateChanged(
+                    state: Int
+                ) {
 
                     if (screen.player !== exo) return
 
@@ -719,7 +721,6 @@ class MultiScreenActivity : AppCompatActivity() {
                     ?.encodedPath
                     ?.endsWith(".m3u8", true) == true
             ) {
-
                 item.setMimeType(
                     MimeTypes.APPLICATION_M3U8
                 )
@@ -743,7 +744,9 @@ class MultiScreenActivity : AppCompatActivity() {
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    override fun dispatchKeyEvent(
+        event: KeyEvent
+    ): Boolean {
 
         if (
             picker?.isShowing != true &&
@@ -761,10 +764,11 @@ class MultiScreenActivity : AppCompatActivity() {
                 val used = screens.take(count)
                     .mapIndexedNotNull { i, screen ->
 
-                        if (i != active)
+                        if (i != active) {
                             screen.media?.id
-                        else
+                        } else {
                             null
+                        }
 
                     }.toSet()
 
@@ -779,24 +783,30 @@ class MultiScreenActivity : AppCompatActivity() {
                     }
 
                     val step =
-                        if (event.keyCode ==
+                        if (
+                            event.keyCode ==
                             KeyEvent.KEYCODE_CHANNEL_UP
-                        ) 1 else -1
+                        ) {
+                            1
+                        } else {
+                            -1
+                        }
 
                     val next =
                         if (current >= 0) {
+
                             (
-                                current +
-                                    step +
-                                    available.size
+                                current + step +
+                                available.size
                             ) % available.size
+
+                        } else if (step > 0) {
+
+                            0
 
                         } else {
 
-                            if (step > 0)
-                                0
-                            else
-                                available.lastIndex
+                            available.lastIndex
                         }
 
                     val selected = available[next]
@@ -823,10 +833,11 @@ class MultiScreenActivity : AppCompatActivity() {
         val used = screens.take(count)
             .mapIndexedNotNull { i, screen ->
 
-                if (i != index)
+                if (i != index) {
                     screen.media?.id
-                else
+                } else {
                     null
+                }
 
             }.toSet()
 
@@ -837,16 +848,12 @@ class MultiScreenActivity : AppCompatActivity() {
         val content = col()
 
         content.setPadding(
-            dp(16),
-            dp(8),
-            dp(16),
-            dp(8)
+            dp(16), dp(8), dp(16), dp(8)
         )
 
         val search = EditText(this)
 
         search.setSingleLine(true)
-
         search.hint = "Kanal ara"
 
         search.setTextColor(Color.WHITE)
@@ -855,10 +862,7 @@ class MultiScreenActivity : AppCompatActivity() {
         search.background = shape(panel)
 
         search.setPadding(
-            dp(12),
-            dp(8),
-            dp(12),
-            dp(8)
+            dp(12), dp(8), dp(12), dp(8)
         )
 
         content.addView(
@@ -869,11 +873,7 @@ class MultiScreenActivity : AppCompatActivity() {
         val list = ListView(this)
 
         list.setSelector(
-            shape(
-                0x554F4C9A.toInt(),
-                8,
-                lavender
-            )
+            shape(0x554F4C9A.toInt(), 8, lavender)
         )
 
         var filtered = available
@@ -899,21 +899,13 @@ class MultiScreenActivity : AppCompatActivity() {
 
                 val item =
                     (convertView as? TextView)
-                        ?: label(
-                            "",
-                            15,
-                            Color.WHITE,
-                            true
-                        )
+                        ?: label("", 15, Color.WHITE, true)
 
                 item.text =
                     channel.title + "\n" + channel.category
 
                 item.setPadding(
-                    dp(12),
-                    dp(10),
-                    dp(12),
-                    dp(10)
+                    dp(12), dp(10), dp(12), dp(10)
                 )
 
                 item.background = shape(panel, 8)
@@ -925,8 +917,8 @@ class MultiScreenActivity : AppCompatActivity() {
         list.adapter = adapter
 
         val listHeight =
-            (resources.displayMetrics.heightPixels *
-                0.44f).toInt()
+            (resources.displayMetrics.heightPixels * 0.44f)
+                .toInt()
 
         content.addView(
             list,
@@ -934,13 +926,9 @@ class MultiScreenActivity : AppCompatActivity() {
         )
 
         val dialog = AlertDialog.Builder(this)
-
             .setTitle("Ekran ${index + 1} • kanal seç")
-
             .setView(content)
-
             .setNegativeButton("Kapat", null)
-
             .create()
 
         picker = dialog
@@ -967,13 +955,15 @@ class MultiScreenActivity : AppCompatActivity() {
                     filtered = available.filter {
 
                         it.title.contains(term, true) ||
-                            it.category.contains(term, true)
+                        it.category.contains(term, true)
                     }
 
                     adapter.notifyDataSetChanged()
                 }
 
-                override fun afterTextChanged(s: Editable?) {}
+                override fun afterTextChanged(
+                    s: Editable?
+                ) {}
             }
         )
 
@@ -988,7 +978,6 @@ class MultiScreenActivity : AppCompatActivity() {
             val screen = screens[index]
 
             screen.media = selected
-
             screen.title?.text = selected.title
 
             selectAudio(index)
@@ -997,9 +986,7 @@ class MultiScreenActivity : AppCompatActivity() {
         }
 
         dialog.setOnDismissListener {
-
             picker = null
-
             immersive()
         }
 
@@ -1035,7 +1022,6 @@ class MultiScreenActivity : AppCompatActivity() {
         started = true
 
         for (index in 0 until count) {
-
             startScreen(index)
         }
     }
@@ -1058,7 +1044,6 @@ class MultiScreenActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
 
         if (channels.isNotEmpty()) {
-
             render()
         }
     }
@@ -1068,7 +1053,6 @@ class MultiScreenActivity : AppCompatActivity() {
         picker?.dismiss()
 
         screens.indices.forEach {
-
             releaseScreen(it)
         }
 
