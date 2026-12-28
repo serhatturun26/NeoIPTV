@@ -165,17 +165,16 @@ data class MovieInfo(
             val rawYear = field(objects, "year", "releasedate", "release_date", "releaseDate")
             val imdb = rating(field(objects, "imdb_rating", "imdbRating", "imdb_score",
                 "imdb-rating", "IMDbRating", "imdb"), 10)
-            val five = rating(field(objects, "rating_5based"), 5)
-            val rawScore = field(objects, "rating", "score")
-            val ten = rating(rawScore, 10)
-            val providerRating = when {
-                five.isNotBlank() -> "$five / 5"
-                ten.isNotBlank() && rawScore.trim().endsWith("/10") -> "$ten / 10"
-                ten.isNotBlank() -> "$ten (ölçek belirtilmemiş)"
-                rating(rawScore, 5).isNotBlank() && rawScore.trim().endsWith("/5") ->
-                    "${rating(rawScore, 5)} / 5"
-                else -> fallback.providerRating
+            fun providerScore(scale: Int?, vararg keys: String): ProviderScore? {
+                for (key in keys) for (obj in objects) {
+                    ProviderScore.parse(readText(obj, key), scale)?.let { return it }
+                }
+                return null
             }
+            val score = providerScore(5, "rating_5based", "rating-5based") ?:
+                providerScore(10, "rating_10based", "rating-10based") ?:
+                providerScore(null, "provider_rating", "provider-rating", "providerRating", "rating", "score")
+            val providerRating = score?.sourceText() ?: fallback.providerRating
             val seconds = field(objects, "duration_secs", "duration-seconds").toLongOrNull()
             val duration = field(objects, "duration", "runtime").ifBlank {
                 if (seconds != null && seconds >= 60) "${seconds / 60} dk" else ""
@@ -383,7 +382,9 @@ class Catalog {
         val attributes = listOf("plot", "description", "overview", "tvg-description",
             "genre", "tvg-genre", "year", "releasedate", "release_date", "duration",
             "runtime", "director", "cast", "actors", "imdb-rating", "imdb_rating",
-            "imdbRating", "imdb_score", "imdb", "rating", "rating_5based")
+            "imdbRating", "imdb_score", "imdb", "rating", "score",
+            "provider_rating", "provider-rating", "providerRating",
+            "rating_5based", "rating-5based", "rating_10based", "rating-10based")
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             when {
