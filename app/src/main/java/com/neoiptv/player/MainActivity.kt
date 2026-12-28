@@ -91,6 +91,17 @@ class MainActivity : AppCompatActivity() {
     private var guideCheckedAt = 0L
     private val guideCache = linkedMapOf<String, Pair<Long, List<EpgProgram>>>()
     private lateinit var vault: Vault
+    private val catalogStore by lazy { CatalogStore(applicationContext) }
+    private val catalogSavedAt = mutableMapOf<Kind, Long>()
+    private val catalogAttempts = mutableMapOf<Kind, Long>()
+    private val diskChecked = mutableSetOf<Kind>()
+    private val dailyCatalogCheck = object : Runnable {
+        override fun run() {
+            if (!foreground) return
+            refreshDueCatalogs()
+            handler.postDelayed(this, 15L * 60L * 1000L)
+        }
+    }
     private val prefs by lazy { getSharedPreferences("neo_v2", MODE_PRIVATE) }
     private val handler = Handler(Looper.getMainLooper())
     private val images = Executors.newFixedThreadPool(3)
@@ -210,6 +221,7 @@ class MainActivity : AppCompatActivity() {
                 for (i in 0 until array.length()) profiles.add(Source.from(array.getJSONObject(i)))
             }
         } catch (_: Exception) { notice = "Kayıtlı hesaplar okunamadı. Yeniden hesap ekleyebilirsin." }
+        catalogStore.setProfiles(profiles)
         source = profiles.firstOrNull { it.id == prefs.getString("active", "") } ?: profiles.firstOrNull()
         readSaved()
         launchLastChannel = settings.resumeLive && source != null
@@ -521,7 +533,7 @@ class MainActivity : AppCompatActivity() {
         page = target; series = null; episodes = emptyList(); query = ""; category = "Tümü"; notice = ""
         resetLibraryFilters()
         val kind = visibleCatalogKind()
-        if (kind != null && source != null && !cache.containsKey(kind)) fetch(kind)
+        if (kind != null && source != null) fetch(kind)
         else render()
     }
 
@@ -541,7 +553,7 @@ class MainActivity : AppCompatActivity() {
         val openedSeries = series
         val kind = visibleCatalogKind()
         if (openedSeries != null) fetchEpisodes(openedSeries)
-        else if (kind != null && source != null && !cache.containsKey(kind)) fetch(kind)
+        else if (kind != null && source != null) fetch(kind)
         else render()
     }
 
@@ -604,6 +616,7 @@ class MainActivity : AppCompatActivity() {
         catalogJobs.values.forEach { it.cancel() }
         episodeJobs.values.forEach { it.cancel() }
         catalogJobs.clear(); catalogErrors.clear()
+        catalogSavedAt.clear(); catalogAttempts.clear(); diskChecked.clear()
         episodeJobs.clear(); episodeErrors.clear(); episodeCache.clear()
         searchIndexes.clear()
         cache.clear(); liveIndex = emptyMap()
@@ -709,6 +722,14 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (series == null) {
+            val savedAt = pageKind()?.let { catalogSavedAt[catalogKey(it)] }
+            if (savedAt != null && savedAt > 0L) {
+                val date = java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale("tr", "TR"))
+                    .format(java.util.Date(savedAt))
+                add(body, txt("Son güncelleme: $date  •  24 saatte bir", 12, MUTED), bottom = 6)
+            }
+        }
         if (page == Page.GUIDE) add(body, txt("Program listesini görmek için bir kanal seç.", 13, MUTED), bottom = 8)
         val filterRow = row()
         val search = EditText(this).apply {
@@ -925,33 +946,112 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun fetch(kind: Kind, force: Boolean = false) {
+    private fun freshCatalog(key: Kind): Boolean {
+        val savedAt = catalogSavedAt[key] ?: return false
+        val now = System.currentTimeMillis()
+        return savedAt > 0L && now >= savedAt && now - savedAt < StoredCatalog.DAY_MS
+    }
+
+    private fun refreshDueCatalogs() {
+        if (source == null || playing != null || !foreground) return
+        // Refresh only catalogs which have been opened in this session.
+        // M3U uses one shared catalog, while Xtream uses one per media kind.
+        cache.keys.map { catalogKey(it) }.distinct().forEach { key ->
+            if (!freshCatalog(key)) fetch(key, display = false)
+        }
+    }
+
+    private data class PreparedCatalog(
+        val snapshot: StoredCatalog,
+        val lists: Map<Kind, List<Media>>,
+        val live: Map<String, Media>?
+    )
+
+    private fun prepareCatalog(profile: Source, kind: Kind, snapshot: StoredCatalog): PreparedCatalog {
+        val lists = if (profile.xtream) mapOf(kind to snapshot.items)
+        else snapshot.items.groupBy { it.kind }.let { groups ->
+            listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES).associateWith { k ->
+                groups[if (k == Kind.SERIES) Kind.EPISODE else k].orEmpty()
+            }
+        }
+        return PreparedCatalog(snapshot, lists, lists[Kind.LIVE]?.associateBy { it.id })
+    }
+
+    private fun installCatalog(key: Kind, prepared: PreparedCatalog) {
+        cache.putAll(prepared.lists)
+        if (prepared.live != null) liveIndex = prepared.live
+        catalogSavedAt[key] = prepared.snapshot.savedAt
+        prepared.lists.keys.forEach { searchIndexes.remove(it.name) }
+    }
+
+    private fun resumeLastLiveIfNeeded(key: Kind) {
+        if (key != Kind.LIVE || !launchLastChannel || !foreground ||
+            page != Page.HOME || playing != null || !cache.containsKey(Kind.LIVE)) return
+        launchLastChannel = false
+        lastLive()?.let { startPlayer(it, 0L) }
+    }
+
+    private fun fetch(kind: Kind, force: Boolean = false, display: Boolean = true) {
         val selected = source ?: return
         val key = catalogKey(kind)
-        // A screen switch never cancels or duplicates a running catalog download.
-        if (catalogJobs.containsKey(key)) { render(); return }
-        if (!force && cache.containsKey(kind)) { render(); return }
+        fun renderVisible() {
+            val visible = visibleCatalogKind()
+            if (visible != null && catalogKey(visible) == key) render()
+        }
+        if (catalogJobs.containsKey(key)) {
+            if (display) render()
+            return
+        }
+        // A fresh RAM catalog never triggers a provider call.
+        if (!force && cache.containsKey(kind) && freshCatalog(key)) {
+            if (display) render()
+            resumeLastLiveIfNeeded(key)
+            return
+        }
+        // Failed automatic requests are throttled; manual Refresh bypasses this.
+        val lastAttempt = catalogAttempts[key]
+        if (!force && lastAttempt != null &&
+            SystemClock.elapsedRealtime() - lastAttempt < 15L * 60L * 1000L &&
+            diskChecked.contains(key)) {
+            if (display) render()
+            return
+        }
         val token = generation
         catalogErrors.remove(key)
         val download = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val (result, newLiveIndex) = withContext(Dispatchers.IO) {
-                    val lists = if (selected.xtream) mapOf(kind to api.load(selected, kind))
-                    else api.playlist(selected).groupBy { it.kind }.let { groups ->
-                        listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES).associateWith { k ->
-                            groups[if (k == Kind.SERIES) Kind.EPISODE else k].orEmpty()
-                        }
+                // First try the encrypted disk snapshot, even for a manual
+                // refresh, so the previous list remains available on failure.
+                if (!diskChecked.contains(key)) {
+                    val stored = withContext(Dispatchers.IO) {
+                        catalogStore.read(selected, key)?.let { prepareCatalog(selected, key, it) }
                     }
-                    lists to lists[Kind.LIVE]?.associateBy { it.id }
+                    if (token != generation || source != selected) return@launch
+                    diskChecked.add(key)
+                    if (stored != null && !cache.containsKey(kind)) {
+                        installCatalog(key, stored)
+                        if (!force && stored.snapshot.fresh()) return@launch
+                        renderVisible()
+                        resumeLastLiveIfNeeded(key)
+                    }
+                }
+                if (!force && cache.containsKey(kind) && freshCatalog(key)) return@launch
+                catalogAttempts[key] = SystemClock.elapsedRealtime()
+                val (prepared, saved) = withContext(Dispatchers.IO) {
+                    val items = if (selected.xtream) api.load(selected, key)
+                        else api.playlist(selected)
+                    val snapshot = StoredCatalog(System.currentTimeMillis(), items)
+                    val result = prepareCatalog(selected, key, snapshot)
+                    result to catalogStore.write(selected, key, snapshot)
                 }
                 if (token != generation || source != selected) return@launch
-                cache.putAll(result)
-                if (newLiveIndex != null) liveIndex = newLiveIndex
-                result.keys.forEach { searchIndexes.remove(it.name) }
-                if (force && result.keys.any { it != Kind.LIVE }) {
+                installCatalog(key, prepared)
+                if (prepared.lists.keys.any { it != Kind.LIVE }) {
                     movieInfoCache.clear()
                     detailsRevision++
                 }
+                if (!saved) catalogErrors[key] =
+                    "Liste açıldı ancak cihazda saklanamadı; sonraki açılışta tekrar yüklenebilir."
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) {
                 if (token == generation && source == selected) {
@@ -962,20 +1062,13 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 if (token == generation && source == selected) {
                     catalogJobs.remove(key)
-                    val visible = visibleCatalogKind()
-                    // Do not rebuild another screen or interrupt playback.
-                    if (visible != null && catalogKey(visible) == key) render()
-                    if (key == Kind.LIVE && launchLastChannel) {
-                        launchLastChannel = false
-                        if (page == Page.HOME && foreground && catalogErrors[key].isNullOrEmpty()) {
-                            lastLive()?.let { startPlayer(it, 0L) }
-                        }
-                    }
+                    renderVisible()
+                    resumeLastLiveIfNeeded(key)
                 }
             }
         }
         catalogJobs[key] = download
-        render()
+        renderVisible()
         download.start()
     }
 
@@ -1122,7 +1215,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 3.5", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 3.6", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -1572,7 +1665,13 @@ class MainActivity : AppCompatActivity() {
                             vault.remove("favorites:${profile.id}")
                             vault.remove("recent:${profile.id}")
                         }
-                        dialog.dismiss(); activate(profile, initial)
+                        val preloadedAt = if (initial != null) System.currentTimeMillis() else 0L
+                        val preloadSaved = if (initial != null) withContext(Dispatchers.IO) {
+                            catalogStore.write(profile, Kind.LIVE, StoredCatalog(preloadedAt, initial))
+                        } else true
+                        dialog.dismiss()
+                        activate(profile, initial, preloadedAt)
+                        if (!preloadSaved) toast("Liste cihazda saklanamadı; Yenile ile tekrar dene.")
                     } catch (e: CancellationException) { throw e }
                       catch (_: Exception) { if (dialog.isShowing) toast("Bağlantı başarısız. Adres ve giriş bilgilerini kontrol et.") }
                     finally { positive.isEnabled = true; positive.text = "Bağlan" }
@@ -1584,9 +1683,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun saveProfiles() {
         vault.put("profiles", JSONArray().apply { profiles.forEach { put(it.json()) } }.toString())
+        catalogStore.setProfiles(profiles)
     }
 
-    private fun activate(profile: Source, preloaded: List<Media>? = null) {
+    private fun activate(profile: Source, preloaded: List<Media>? = null, preloadedAt: Long = 0L) {
         if (source == profile && preloaded == null) {
             go(Page.HOME)
             return
@@ -1594,9 +1694,11 @@ class MainActivity : AppCompatActivity() {
         clearCatalogSession()
         unlockedProfiles.clear(); guideCache.clear()
         source = profile; prefs.edit().putString("active", profile.id).apply()
-        if (preloaded != null) cache.putAll(listOf(Kind.LIVE, Kind.MOVIE, Kind.SERIES)
-            .associateWith { k -> preloaded.filter { it.kind == (if (k == Kind.SERIES) Kind.EPISODE else k) } })
-        liveIndex = cache[Kind.LIVE].orEmpty().associateBy { it.id }
+        if (preloaded != null) {
+            installCatalog(Kind.LIVE, prepareCatalog(profile, Kind.LIVE,
+                StoredCatalog(preloadedAt, preloaded)))
+            diskChecked.add(Kind.LIVE)
+        }
         readSaved(); go(Page.HOME)
     }
 
@@ -2744,6 +2846,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         foreground = false
+        handler.removeCallbacks(dailyCatalogCheck)
         bufferingSince = 0L; stableSince = 0L
         savePosition()
         handler.removeCallbacks(hideControlsTask)
@@ -2762,6 +2865,10 @@ class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         foreground = true
+        resumeLastLiveIfNeeded(Kind.LIVE)
+        refreshDueCatalogs()
+        handler.removeCallbacks(dailyCatalogCheck)
+        handler.postDelayed(dailyCatalogCheck, 15L * 60L * 1000L)
         if (wasPlayingBeforeStop) player?.let {
             if (it.playerError != null || it.playbackState == Player.STATE_IDLE) {
                 if (playing?.kind == Kind.LIVE) it.seekToDefaultPosition()
@@ -2778,6 +2885,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(dailyCatalogCheck)
         catalogSearchJob?.cancel()
         movieInfoJob?.cancel()
         movieInfoDialog?.dismiss()
