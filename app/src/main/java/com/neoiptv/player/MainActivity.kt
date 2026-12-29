@@ -168,6 +168,13 @@ class MainActivity : AppCompatActivity() {
     private var homeHeroTask: Runnable? = null
     private var homeLoadJob: Job? = null
     private var homeOrderJob: Job? = null
+    private data class HomeRated(
+        val films: List<Media>?, val shows: List<Media>?, val revision: Long,
+        val year: Int, val items: List<Media>
+    )
+    private var homeRated: HomeRated? = null
+    private var globalSearchDialog: Dialog? = null
+    private var refreshGlobalSearch: (() -> Unit)? = null
     private data class ReadyReleaseOrder(
         val snapshot: List<Media>, val revision: Long, val year: Int, val items: List<Media>
     )
@@ -381,6 +388,45 @@ class MainActivity : AppCompatActivity() {
         parent.addView(view, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(margin) })
     }
 
+    private fun headerAction(search: Boolean, label: String, action: () -> Unit): View {
+        val icon = object : View(this) {
+            private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = WHITE
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.8f
+                strokeCap = android.graphics.Paint.Cap.ROUND
+            }
+            override fun onDraw(canvas: android.graphics.Canvas) {
+                super.onDraw(canvas)
+                val scale = minOf(width, height) / 44f
+                canvas.save()
+                canvas.translate(width / 2f, height / 2f)
+                canvas.scale(scale, scale)
+                if (search) {
+                    canvas.drawCircle(-2.5f, -2.5f, 7f, paint)
+                    canvas.drawLine(2.6f, 2.6f, 9f, 9f, paint)
+                } else {
+                    canvas.drawCircle(0f, 0f, 6.5f, paint)
+                    canvas.drawCircle(0f, 0f, 2.5f, paint)
+                    for (i in 0..7) {
+                        canvas.save()
+                        canvas.rotate(i * 45f)
+                        canvas.drawLine(0f, -7.5f, 0f, -10.5f, paint)
+                        canvas.restore()
+                    }
+                }
+                canvas.restore()
+            }
+        }
+        return icon.apply {
+            background = selector(PANEL, 11)
+            isClickable = true; isFocusable = true
+            contentDescription = label
+            tag = "focus:header:$label"
+            setOnClickListener { action() }
+        }
+    }
+
     private fun navItem(destination: Page, mobile: Boolean): View {
         val selected = page == destination
         val color = if (selected) LAVENDER else MUTED
@@ -504,9 +550,18 @@ class MainActivity : AppCompatActivity() {
             header.addView(txt("NEO", brandSize, WHITE, true))
             header.addView(txt(" IPTV", brandSize, LAVENDER, true))
             header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            header.addView(button("⚙ Ayarlar") { go(Page.SETTINGS) }.apply {
-                minHeight = dp(38); contentDescription = "Ayarlar"
-            }, LinearLayout.LayoutParams(-2, dp(40)))
+            if (page == Page.HOME) {
+                header.addView(headerAction(true, "Genel arama") { showGlobalSearch() },
+                    LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(5) })
+            }
+            if (page == Page.HOME) {
+                header.addView(headerAction(false, "Ayarlar") { go(Page.SETTINGS) },
+                    LinearLayout.LayoutParams(dp(44), dp(44)))
+            } else {
+                header.addView(button("⚙ Ayarlar") { go(Page.SETTINGS) }.apply {
+                    minHeight = dp(38); contentDescription = "Ayarlar"
+                }, LinearLayout.LayoutParams(-2, dp(40)))
+            }
             add(root, header)
         }
         val content = LinearLayout(this).apply {
@@ -627,19 +682,15 @@ class MainActivity : AppCompatActivity() {
         val movies = homeLatestItems(movieOrder.orEmpty(), year, 14)
         val shows = homeLatestItems(seriesOrder.orEmpty(), year, 14)
         val live = dashboardItems(cache[Kind.LIVE].orEmpty(), 14)
-        val profileRow = row().apply {
-            setPadding(dp(2), dp(3), dp(2), dp(6))
+        if (isTv) {
+            val top = row()
+            top.addView(txt("Ana sayfa", 21, WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
+            top.addView(headerAction(true, "Genel arama") { showGlobalSearch() },
+                LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(6) })
+            top.addView(headerAction(false, "Ayarlar") { go(Page.SETTINGS) },
+                LinearLayout.LayoutParams(dp(44), dp(44)))
+            add(inner, top, bottom = 7)
         }
-        val accountLabel = col()
-        add(accountLabel, txt(profile.name, if (isTv) 18 else 16, WHITE, true).apply {
-            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        add(accountLabel, txt(if (profile.xtream) "Xtream hesabı" else "M3U hesabı", 11, MUTED))
-        profileRow.addView(accountLabel, LinearLayout.LayoutParams(0, -2, 1f))
-        profileRow.addView(button("Hesaplar") { go(Page.PROFILES) }.apply {
-            tag = "focus:home:account"; minHeight = dp(36)
-        })
-        add(inner, profileRow, bottom = 6)
         val featured = (movies.filter { artwork(it).toHttpUrlOrNull() != null }.take(3) +
             shows.filter { artwork(it).toHttpUrlOrNull() != null }.take(3)).distinctBy { it.id }
         val heroItems = featured.ifEmpty {
@@ -647,17 +698,17 @@ class MainActivity : AppCompatActivity() {
         }
         if (heroItems.isNotEmpty()) {
             val hero = cinemaHero(heroItems)
-            add(inner, hero, height = hero.minimumHeight, bottom = 18)
+            add(inner, hero, bottom = 8)
         } else {
             val banner = col().apply {
                 setPadding(dp(20), dp(20), dp(20), dp(20))
                 background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
                     intArrayOf(PANEL2, BG)).apply { cornerRadius = dp(18).toFloat() }
             }
-            add(banner, txt("Hoş geldin, ${profile.name}", if (isTv) 26 else 22, WHITE, true), bottom = 6)
+            add(banner, txt("Yayınların", if (isTv) 26 else 22, WHITE, true), bottom = 6)
             add(banner, txt(if (busy || catalogJobs.isNotEmpty()) "Yayınların hazırlanıyor…" else "Yayın kataloğunu keşfet.", 14, MUTED), bottom = 14)
             add(banner, heroButton("▶ Canlı TV") { go(Page.LIVE) })
-            add(inner, banner, bottom = 16)
+            add(inner, banner, bottom = 9)
         }
 
         val unfinished = dashboardItems(watchEntries.values.map { it.media }, 12)
@@ -674,57 +725,288 @@ class MainActivity : AppCompatActivity() {
             homeQuickCard(Page.FAVORITES, "Listem", "Favorilerim") { go(Page.FAVORITES) },
             homeQuickCard(Page.GUIDE, "TV rehberi", "Program akışı") { go(Page.GUIDE) }
         )
-        // Four cards on a wide TV/tablet; two columns on a handheld screen.
-        val columns = if (resources.configuration.screenWidthDp >= (if (isTv) 950 else 650)) 4 else 2
+        // One compact row unless extreme width/font scaling calls for two.
+        val columns = if (resources.configuration.screenWidthDp < 300 ||
+            resources.configuration.fontScale > 1.25f) 2 else 4
         quick.chunked(columns).forEach { cards ->
             val strip = row()
-            cards.forEachIndexed { index, card -> weighted(strip, card, if (index == cards.lastIndex) 0 else 8) }
-            add(inner, strip, bottom = 8)
+            cards.forEachIndexed { index, card -> weighted(strip, card, if (index == cards.lastIndex) 0 else 6) }
+            add(inner, strip, bottom = 9)
         }
         if (unfinished.isNotEmpty()) shelf(inner, "İzlemeye devam et", Page.CONTINUE, unfinished, true)
         val knownMovies = movies.any { providerRelease(it, movieInfoCache[it.id]?.second).year != null }
         val knownShows = shows.any { providerRelease(it, movieInfoCache[it.id]?.second).year != null }
-        shelf(inner, if (knownMovies || movieOrder == null) "En yeni filmler" else "Filmler",
+        val currentMovies = movies.firstOrNull()?.let { providerRelease(it, movieInfoCache[it.id]?.second).year } == year
+        val currentShows = shows.firstOrNull()?.let { providerRelease(it, movieInfoCache[it.id]?.second).year } == year
+        shelf(inner, if (currentMovies) "$year · En yeni filmler" else if (knownMovies || movieOrder == null)
+            "En yeni filmler" else "Filmler",
             Page.MOVIES, movies, newest = true, sorting = movieSnapshot != null && movieOrder == null)
-        shelf(inner, if (knownShows || seriesOrder == null) "En yeni diziler" else "Diziler",
+        shelf(inner, if (currentShows) "$year · En yeni diziler" else if (knownShows || seriesOrder == null)
+            "En yeni diziler" else "Diziler",
             Page.SERIES, shows, newest = true, sorting = seriesSnapshot != null && seriesOrder == null)
-        val channelItems = (listOfNotNull(recentChannel) + live).distinctBy { it.id }.take(12)
-        shelf(inner, "Canlı TV", Page.LIVE, channelItems)
-        val favorites = dashboardItems(savedFavorites.values.toList(), 12)
-        if (favorites.isNotEmpty()) shelf(inner, "Listem", Page.FAVORITES, favorites)
-        val viewed = dashboardItems(recent.values.toList(), 12)
-        if (viewed.isNotEmpty()) shelf(inner, "Son izlenenler", Page.RECENT, viewed)
-        val accountTools = row()
-        weighted(accountTools, button(if (isTv) "QR ile hesap ekle" else "TV’ye gönder") {
-            if (isTv) showTvPairing() else scanTvQr()
-        }.apply { tag = "focus:home:qr" })
-        weighted(accountTools, button("Hesaplar") { go(Page.PROFILES) }.apply { tag = "focus:home:accounts" }, 0)
-        add(inner, accountTools, bottom = 10)
+        val rated = readyHomeRated(movieSnapshot, seriesSnapshot, year)
+        if (!rated.isNullOrEmpty()) {
+            shelf(inner, "Yüksek puanlı içerikler", Page.MOVIES, rated,
+                allAction = { showGlobalSearch("puan:8", LibrarySort.SCORE_DESC, ratedOnly = true) }, shelfKey = "rated")
+        }
         prepareHomeReleaseOrders(year)
         scheduleDashboardLoads()
     }
 
+    // A compact account-local search. The same index is reused while typing; no
+    // new provider request and no external metadata service is used by the search.
+    private fun showGlobalSearch(initialQuery: String = "", sort: LibrarySort = LibrarySort.PROVIDER,
+                                 ratedOnly: Boolean = false) {
+        if (source == null) { pickSourceType(); return }
+        globalSearchDialog?.dismiss()
+        val session = generation
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        globalSearchDialog = dialog
+        val frame = col().apply {
+            background = shape(BG, 18, PANEL2)
+            setPadding(dp(13), dp(13), dp(13), dp(10))
+        }
+        val heading = row()
+        heading.addView(txt(if (ratedOnly) "Yüksek puanlı içerikler" else "Genel arama",
+            if (isTv) 22 else 19, WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
+        heading.addView(button("×") { dialog.dismiss() }.apply {
+            contentDescription = "Aramayı kapat"; minHeight = dp(40)
+        })
+        add(frame, heading, bottom = 8)
+        val input = EditText(this).apply {
+            setSingleLine(true)
+            hint = "Kanal, film veya dizi ara…"
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setText(initialQuery)
+            setTextColor(WHITE); setHintTextColor(MUTED)
+            textSize = 15f
+            background = selector(PANEL, 11)
+            setPadding(dp(12), dp(8), dp(9), dp(8)); minHeight = dp(46)
+        }
+        val searchRow = row()
+        searchRow.addView(input, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        searchRow.addView(button("×") { input.setText("") }.apply { contentDescription = "Aramayı temizle" })
+        add(frame, searchRow, bottom = 8)
+        var kind = LibraryKind.ALL
+        val chips = row()
+        val chipViews = linkedMapOf<LibraryKind, TextView>()
+        val count = txt("", 12, MUTED).apply { maxLines = 3 }
+        val results = object : BaseAdapter() {
+            private var items: List<Media> = emptyList()
+            fun replace(value: List<Media>) { items = value; notifyDataSetChanged() }
+            override fun getCount() = items.size
+            override fun getItem(position: Int) = items[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val media = getItem(position)
+                val item = convertView as? LinearLayout ?: row().apply {
+                    background = shape(PANEL, 10)
+                    setPadding(dp(7), dp(6), dp(9), dp(6))
+                    minimumHeight = dp(70)
+                    val image = ImageView(this@MainActivity).apply {
+                        background = shape(PANEL2, 7)
+                        clipToOutline = true
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }
+                    addView(image, LinearLayout.LayoutParams(dp(48), dp(59)).apply { marginEnd = dp(10) })
+                    val labels = col()
+                    add(labels, txt("", if (isTv) 16 else 14, WHITE, true).apply {
+                        maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+                    }, bottom = 3)
+                    add(labels, txt("", 11, MUTED).apply {
+                        maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(txt("›", 22, LAVENDER, true))
+                }
+                val image = item.getChildAt(0) as ImageView
+                val labels = item.getChildAt(1) as LinearLayout
+                val info = movieInfoCache[media.id]?.second ?: media.metadata
+                val type = when (media.kind) {
+                    Kind.LIVE -> "Canlı TV"
+                    Kind.MOVIE -> "Film"
+                    Kind.SERIES -> "Dizi"
+                    Kind.EPISODE -> "Dizi bölümü"
+                }
+                val score = ProviderScore.parse(info?.providerRating)?.let { "★ ${it.normalizedText()}/10" }
+                val release = providerRelease(media, info)
+                (labels.getChildAt(0) as TextView).text = media.title
+                (labels.getChildAt(1) as TextView).text = listOfNotNull(type, release.year?.toString(),
+                    score, media.category.takeIf { it.isNotBlank() }).joinToString(" • ")
+                image.scaleType = if (media.kind == Kind.LIVE) ImageView.ScaleType.FIT_CENTER
+                    else ImageView.ScaleType.CENTER_CROP
+                val address = artwork(media)
+                loadImage(image, address)
+                item.contentDescription = "${media.title}, $type"
+                return item
+            }
+        }
+        val list = ListView(this).apply {
+            adapter = results
+            divider = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(6)
+            setSelector(shape(Color.TRANSPARENT, 10, LAVENDER))
+            setDrawSelectorOnTop(true)
+            isFocusable = true
+            clipToPadding = false
+        }
+        var request: Job? = null
+        var indexTask: Deferred<LibraryIndex>? = null
+        var indexedSnapshots: List<List<Media>?>? = null
+        var indexedRevision = -1L
+
+        fun runSearch(immediate: Boolean = false) {
+            request?.cancel()
+            if (session != generation || globalSearchDialog !== dialog) return
+            val q = input.text.toString().trim()
+            val chosen = kind
+            val snapshots = listOf(cache[Kind.LIVE], cache[Kind.MOVIE], cache[Kind.SERIES])
+            val pending = snapshots.any { it == null }
+            val suffix = if (pending) " • Bazı listeler henüz hazır değil" else ""
+            val oldSnapshots = indexedSnapshots
+            val changed = oldSnapshots == null || snapshots.indices.any { oldSnapshots[it] !== snapshots[it] } ||
+                indexedRevision != detailsRevision
+            if (changed) {
+                indexTask?.cancel(); indexTask = null
+                indexedSnapshots = snapshots; indexedRevision = detailsRevision
+            }
+            if (q.isBlank() && !ratedOnly) {
+                results.replace(emptyList()); list.isEnabled = true
+                count.text = "Aramak istediğin içeriğin adını yaz.$suffix"
+                return
+            }
+            count.text = "Aranıyor…"
+            list.isEnabled = false
+            request = lifecycleScope.launch {
+                try {
+                    if (!immediate) delay(200)
+                    val task = indexTask ?: run {
+                        val visible = snapshots.map { visibleMedia(it.orEmpty()) }
+                        val details = movieInfoCache.mapValues { it.value.second }
+                        val year = currentReleaseYear()
+                        lifecycleScope.async(Dispatchers.Default) {
+                            val combined = ArrayList<Media>(visible.sumOf { it.size })
+                            for (part in visible) {
+                                part.forEachIndexed { i, media ->
+                                    if (i % 256 == 0) ensureActive()
+                                    if (ratedOnly) {
+                                        if (media.kind !in listOf(Kind.MOVIE, Kind.SERIES) ||
+                                            hiddenPreviewWords.containsMatchIn(searchKey(media.category + " " + media.title)))
+                                            return@forEachIndexed
+                                        val release = providerRelease(media, details[media.id])
+                                        if (release.year != null && release.year > year) return@forEachIndexed
+                                    }
+                                    combined.add(media)
+                                }
+                            }
+                            LibraryIndex.build(combined, details)
+                        }.also { indexTask = it }
+                    }
+                    val index = task.await()
+                    val found = withContext(Dispatchers.Default) {
+                        index.search(q, "Tümü", sort, chosen, if (ratedOnly) 8.0 else 0.0, LibraryYear.ALL)
+                    }
+                    if (session == generation && globalSearchDialog === dialog &&
+                        input.text.toString().trim() == q && kind == chosen) {
+                        results.replace(found); list.isEnabled = true
+                        count.text = (if (found.isEmpty()) "Sonuç bulunamadı" else "${found.size} sonuç") + suffix
+                        if (found.isNotEmpty()) list.setSelection(0)
+                    }
+                } catch (e: CancellationException) { throw e }
+                  catch (_: Exception) {
+                    if (globalSearchDialog === dialog) {
+                        indexTask?.cancel(); indexTask = null
+                        results.replace(emptyList()); list.isEnabled = true; count.text = "Arama tamamlanamadı. Tekrar dene."
+                    }
+                }
+            }
+        }
+
+        val types = if (ratedOnly) LibraryKind.entries.filter { it != LibraryKind.LIVE } else LibraryKind.entries
+        types.forEachIndexed { index, type ->
+            val chip = button(if (type == LibraryKind.LIVE) "TV" else type.label, kind == type) {
+                kind = type
+                chipViews.forEach { (k, v) ->
+                    v.background = selector(if (k == kind) PURPLE else PANEL, 10)
+                    v.isSelected = k == kind
+                }
+                runSearch(true)
+            }.apply {
+                maxLines = 1
+                setPadding(dp(4), dp(6), dp(4), dp(6)); minHeight = dp(38)
+                isSelected = kind == type
+            }
+            chipViews[type] = chip
+            weighted(chips, chip, if (index == types.lastIndex) 0 else 6)
+        }
+        add(frame, chips, bottom = 7)
+        add(frame, count, bottom = 6)
+        frame.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { runSearch() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        input.setOnEditorActionListener { view, action, _ ->
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                    .hideSoftInputFromWindow(view.windowToken, 0)
+                runSearch(true)
+                if (isTv) list.requestFocus()
+                true
+            } else false
+        }
+        list.setOnItemClickListener { _, _, position, _ ->
+            if (!list.isEnabled || session != generation) return@setOnItemClickListener
+            val media = results.getItem(position)
+            if (!canView(media)) { toast("Bu kategori kilitli."); return@setOnItemClickListener }
+            dialog.dismiss()
+            if (media.kind == Kind.LIVE) openMedia(media) else cinemaDetails(media)
+        }
+        dialog.setContentView(frame)
+        dialog.setOnDismissListener {
+            request?.cancel(); indexTask?.cancel()
+            if (globalSearchDialog === dialog) {
+                globalSearchDialog = null
+                refreshGlobalSearch = null
+            }
+        }
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * (if (isTv) .70f else .95f)).toInt(),
+            (resources.displayMetrics.heightPixels * (if (isTv) .86f else .83f)).toInt()
+        )
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+            WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        input.requestFocus()
+        input.setSelection(input.text.length)
+        refreshGlobalSearch = { runSearch(true) }
+        runSearch(true)
+        // Home already schedules normal per-account loads. Search doesn't bypass
+        // daily caching or trigger individual details requests.
+        scheduleDashboardLoads()
+    }
+
     private fun homeQuickCard(destination: Page, title: String, subtitle: String, action: () -> Unit): View {
-        val card = row().apply {
-            background = selector(PANEL, 13)
-            setPadding(dp(10), dp(10), dp(9), dp(10))
-            minimumHeight = dp(if (isTv) 66 else 62)
+        val card = col().apply {
+            gravity = Gravity.CENTER
+            background = selector(PANEL, 12)
+            setPadding(dp(3), dp(8), dp(3), dp(8))
+            minimumHeight = dp(if (isTv) 68 else 63)
             isFocusable = true; isClickable = true
             tag = "focus:home:quick:$destination"
             contentDescription = "$title, $subtitle"
             setOnClickListener { action() }
         }
-        val icon = FrameLayout(this).apply { background = shape(PANEL2, 10) }
-        icon.addView(DashboardIcon(destination, LAVENDER), FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER))
-        card.addView(icon, LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(9) })
-        val content = col()
-        add(content, txt(title, if (isTv) 16 else 14, WHITE, true).apply {
-            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
-        }, bottom = 2)
-        add(content, txt(subtitle, 11, MUTED).apply {
-            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        add(card, DashboardIcon(destination, LAVENDER), dp(if (isTv) 26 else 23), dp(if (isTv) 26 else 23), 5)
+        add(card, txt(title, if (isTv) 14 else 11, WHITE, true).apply {
+            gravity = Gravity.CENTER
+            maxLines = 2
+            ellipsize = android.text.TextUtils.TruncateAt.END
         })
-        card.addView(content, LinearLayout.LayoutParams(0, -2, 1f))
         return card
     }
 
@@ -760,95 +1042,148 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { action() }
         }
 
-    private fun cinemaHero(items: List<Media>): FrameLayout {
+    private fun cinemaHero(items: List<Media>): View {
         val widthDp = resources.configuration.screenWidthDp
         val heightDp = resources.configuration.screenHeightDp
-        val tileHeight = if (isTv) (heightDp * .48f).toInt().coerceIn(190, 350)
-            else if (widthDp > heightDp) 220 else (widthDp * .72f).toInt().coerceIn(225, 320)
+        val largeText = resources.configuration.fontScale > 1.2f
+        val tileHeight = if (isTv) (heightDp * .39f).toInt().coerceIn(155, 275)
+            else if (widthDp > heightDp) 185
+            else ((widthDp - 28) * .5625f).toInt().coerceIn(if (largeText) 205 else 170, 275)
+        val wrapper = col()
         val panel = FrameLayout(this).apply {
-            minimumHeight = dp(tileHeight)
-            layoutParams = LinearLayout.LayoutParams(-1, dp(tileHeight))
-            background = shape(PANEL, 18); clipToOutline = true
+            background = shape(PANEL, 16)
+            clipToOutline = true
         }
-        val picture = ImageView(this).apply {
+        add(wrapper, panel, -1, dp(tileHeight), if (items.size > 1) 2 else 0)
+        val picture = object : ImageView(this) {
+            var liveArtwork = false
+            fun adjustScale() {
+                val image = drawable
+                scaleType = when {
+                    liveArtwork -> ImageView.ScaleType.FIT_CENTER
+                    image != null && image.intrinsicWidth > 0 && image.intrinsicHeight > 0 &&
+                        image.intrinsicWidth < image.intrinsicHeight * 1.15f -> ImageView.ScaleType.FIT_END
+                    else -> ImageView.ScaleType.CENTER_CROP
+                }
+            }
+            override fun setImageBitmap(bitmap: Bitmap?) {
+                super.setImageBitmap(bitmap)
+                adjustScale()
+            }
+        }.apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        val imageWidth = if (isTv) dp((widthDp * .54f).toInt()) else -1
+        val imageWidth = if (isTv) dp((widthDp * .48f).toInt()) else -1
         panel.addView(picture, FrameLayout.LayoutParams(imageWidth, -1, Gravity.END or Gravity.TOP))
         val shade = View(this).apply {
             background = GradientDrawable(
                 if (isTv) GradientDrawable.Orientation.LEFT_RIGHT else GradientDrawable.Orientation.BOTTOM_TOP,
-                if (isTv) intArrayOf(BG, BG, 0xD907101B.toInt(), 0x4007101B)
-                else intArrayOf(BG, 0xE607101B.toInt(), 0x6607101B, 0x1007101B))
+                if (isTv) intArrayOf(BG, 0xEF09121F.toInt(), 0x8009121F.toInt(), 0x0009121F)
+                else intArrayOf(0xF509121F.toInt(), 0xDA09121F.toInt(), 0x5009121F, 0x0009121F))
         }
         panel.addView(shade, FrameLayout.LayoutParams(-1, -1))
-        val info = col().apply { setPadding(dp(18), dp(12), dp(14), dp(14)) }
-        val contentWidth = if (isTv) dp(((widthDp - 145) * .66f).toInt().coerceAtLeast(250)) else -1
+        val info = col().apply { setPadding(dp(13), dp(8), dp(13), dp(11)) }
+        val contentWidth = if (isTv) dp(((widthDp - 155) * .68f).toInt().coerceAtLeast(215)) else -1
         panel.addView(info, FrameLayout.LayoutParams(contentWidth, -2, Gravity.BOTTOM or Gravity.START))
-        val title = txt("", if (isTv) { if (heightDp < 480) 24 else 30 } else 25, WHITE, true).apply {
-            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        val eyebrow = txt("", if (isTv) 11 else 10, LAVENDER, true).apply { maxLines = 1 }
+        val title = txt("", if (isTv) 24 else if (largeText) 18 else 21, WHITE, true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        val facts = txt("", 12, MUTED, true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
-        val description = txt("", 13, WHITE).apply { maxLines = if (isTv) 2 else 1; ellipsize = android.text.TextUtils.TruncateAt.END }
-        add(info, title, bottom = 5)
-        add(info, facts, bottom = 5)
-        add(info, description, bottom = 9)
+        val facts = txt("", if (isTv) 12 else 11, MUTED, true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        add(info, eyebrow, bottom = 3)
+        add(info, title, bottom = 3)
+        add(info, facts, bottom = 7)
         var index = homeHeroIndex.coerceIn(0, items.lastIndex)
         val actions = row()
-        val play = heroButton("▶ İzle") { openMedia(items[index]) }.apply { tag = "focus:hero:play" }
+        val play = heroButton("▶ İzle") { openMedia(items[index]) }.apply {
+            tag = "focus:hero:play"; minHeight = dp(40); maxLines = 1
+        }
         val infoButton = button("Bilgi") {
             val current = items[index]
             if (current.kind == Kind.LIVE) showEpg(current) else cinemaDetails(current)
-        }.apply { tag = "focus:hero:info"; maxLines = 1 }
-        val favorite = button("☆") { toggleFavorite(items[index]) }.apply {
-            tag = "focus:hero:favorite"; contentDescription = "Favorilere ekle veya çıkar"
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+        }.apply {
+            tag = "focus:hero:info"; maxLines = 1; minHeight = dp(40)
         }
-        weighted(actions, play)
-        weighted(actions, infoButton)
-        actions.addView(favorite, LinearLayout.LayoutParams(dp(if (isTv) 54 else 46), -2))
-        add(info, actions, bottom = if (items.size > 1) 5 else 0)
-        val indicators = row()
-        val position = txt("", 12, MUTED, true).apply { gravity = Gravity.CENTER }
+        val favorite = button("☆") { toggleFavorite(items[index]) }.apply {
+            tag = "focus:hero:favorite"
+            setPadding(dp(4), dp(4), dp(4), dp(4)); minHeight = dp(40)
+        }
+        weighted(actions, play, 6)
+        weighted(actions, infoButton, 6)
+        actions.addView(favorite, LinearLayout.LayoutParams(dp(42), dp(40)))
+        add(info, actions)
+        val indicatorViews = mutableListOf<Pair<View, View>>()
         fun update() {
             val media = items[index]
             homeHeroIndex = index
-            val detail = if (media.kind == Kind.LIVE) null else movieInfoCache[media.id]?.second ?: MovieInfo.basic(media)
+            val detail = if (media.kind == Kind.LIVE) null
+                else movieInfoCache[media.id]?.second ?: MovieInfo.basic(media)
+            val release = providerRelease(media, detail)
+            eyebrow.text = when (media.kind) {
+                Kind.LIVE -> "ÖNE ÇIKAN KANAL"
+                Kind.MOVIE -> "ÖNE ÇIKAN FİLM"
+                else -> "ÖNE ÇIKAN DİZİ"
+            }
             title.text = detail?.title?.ifBlank { media.title } ?: media.title
             facts.text = listOfNotNull(
-                when (media.kind) { Kind.LIVE -> "Canlı TV"; Kind.MOVIE -> "Film"; else -> "Dizi" },
-                detail?.year?.takeIf { it.isNotBlank() },
-                detail?.genre?.takeIf { it.isNotBlank() } ?: media.category.takeIf { it.isNotBlank() },
-                ProviderScore.parse(detail?.providerRating)?.let { "★ ${it.normalizedText()}/10" }
+                release.year?.toString(),
+                detail?.genre?.takeIf { it.isNotBlank() },
+                ProviderScore.parse(detail?.providerRating)?.let { "★ ${it.normalizedText()}/10" },
+                if (media.kind == Kind.LIVE) media.category else null
             ).joinToString("  •  ")
-            description.text = detail?.plot.orEmpty()
-            description.visibility = if (!isTv || heightDp >= 480) {
-                if (description.text.isBlank()) View.GONE else View.VISIBLE
-            } else View.GONE
+            facts.visibility = if (facts.text.isBlank()) View.GONE else View.VISIBLE
             play.text = if (media.kind == Kind.SERIES) "▶ Bölümler" else "▶ İzle"
             infoButton.text = if (media.kind == Kind.LIVE) "Rehber" else "Bilgi"
             favorite.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
             favorite.contentDescription = if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle"
-            position.text = "${index + 1} / ${items.size}"
-            picture.scaleType = if (media.kind == Kind.LIVE) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+            picture.liveArtwork = media.kind == Kind.LIVE
             loadImage(picture, artwork(media))
+            picture.adjustScale()
+            indicatorViews.forEachIndexed { i, (target, mark) ->
+                val selected = index == i
+                target.isSelected = selected
+                target.contentDescription = "${i + 1}. vitrin içeriği" + if (selected) ", seçili" else ""
+                mark.background = shape(if (selected) LAVENDER else MUTED, 5)
+                mark.layoutParams = FrameLayout.LayoutParams(dp(if (selected) 18 else 6), dp(5), Gravity.CENTER)
+            }
         }
         if (items.size > 1) {
-            val previous = button("‹") { index = (index + items.size - 1) % items.size; update() }.apply {
-                minHeight = dp(36); contentDescription = "Önceki içerik"; tag = "focus:hero:previous"
+            val indicators = row().apply { gravity = Gravity.CENTER }
+            if (isTv) indicators.addView(button("‹") {
+                index = (index + items.size - 1) % items.size; update()
+            }.apply { minHeight = dp(32); contentDescription = "Önceki içerik"; tag = "focus:hero:previous" },
+                LinearLayout.LayoutParams(dp(37), dp(32)))
+            items.indices.forEach { i ->
+                val dot = FrameLayout(this).apply {
+                    background = StateListDrawable().apply {
+                        addState(intArrayOf(android.R.attr.state_focused), shape(PANEL2, 8, LAVENDER))
+                        addState(intArrayOf(), shape(Color.TRANSPARENT, 8))
+                    }
+                    isClickable = true; isFocusable = true
+                    tag = "focus:hero:dot:$i"
+                    setOnClickListener { index = i; update() }
+                }
+                val mark = View(this)
+                dot.addView(mark, FrameLayout.LayoutParams(dp(6), dp(5), Gravity.CENTER))
+                indicators.addView(dot, LinearLayout.LayoutParams(dp(if (isTv) 33 else 29), dp(32)))
+                indicatorViews.add(dot to mark)
             }
-            val next = button("›") { index = (index + 1) % items.size; update() }.apply {
-                minHeight = dp(36); contentDescription = "Sonraki içerik"; tag = "focus:hero:next"
-            }
-            indicators.addView(previous, LinearLayout.LayoutParams(dp(42), dp(36)))
-            indicators.addView(position, LinearLayout.LayoutParams(0, -2, 1f))
-            indicators.addView(next, LinearLayout.LayoutParams(dp(42), dp(36)))
-            add(info, indicators)
+            if (isTv) indicators.addView(button("›") {
+                index = (index + 1) % items.size; update()
+            }.apply { minHeight = dp(32); contentDescription = "Sonraki içerik"; tag = "focus:hero:next" },
+                LinearLayout.LayoutParams(dp(37), dp(32)))
+            add(wrapper, indicators)
             val rotate = object : Runnable {
                 override fun run() {
-                    if (page != Page.HOME || playing != null || !panel.isAttachedToWindow) return
-                    if (foreground && !panel.hasFocus()) { index = (index + 1) % items.size; update() }
+                    if (page != Page.HOME || playing != null || !wrapper.isAttachedToWindow) return
+                    val visible = android.graphics.Rect()
+                    if (foreground && hasWindowFocus() && !wrapper.hasFocus() &&
+                        wrapper.getLocalVisibleRect(visible) && visible.height() >= panel.height / 2) {
+                        index = (index + 1) % items.size; update()
+                    }
                     handler.postDelayed(this, 9000L)
                 }
             }
@@ -856,19 +1191,21 @@ class MainActivity : AppCompatActivity() {
             handler.postDelayed(rotate, 9000L)
         }
         update()
-        return panel
+        return wrapper
     }
 
     private fun shelf(parent: LinearLayout, title: String, destination: Page,
                       items: List<Media>, resume: Boolean = false,
-                      newest: Boolean = false, sorting: Boolean = false) {
+                      newest: Boolean = false, sorting: Boolean = false,
+                      allAction: (() -> Unit)? = null, shelfKey: String = destination.name) {
         val header = row()
         header.addView(txt(title, if (isTv) 21 else 19, WHITE, true),
             LinearLayout.LayoutParams(0, -2, 1f))
         header.addView(button("Tümü ›") {
-            if (newest) openNewestLibrary(destination) else go(destination)
+            if (allAction != null) allAction() else if (newest) openNewestLibrary(destination) else go(destination)
         }.apply {
-            minHeight = dp(36); tag = "focus:shelf:$destination"
+            minHeight = dp(34); tag = "focus:shelf:$shelfKey"
+            setPadding(dp(9), dp(5), dp(9), dp(5))
         })
         add(parent, header, bottom = 7)
         if (items.isEmpty()) {
@@ -879,8 +1216,8 @@ class MainActivity : AppCompatActivity() {
                 (source != null && !cache.containsKey(key) && catalogErrors[catalogKey(key)] == null))
             val label = if (sorting) "Yayın tarihine göre sıralanıyor…" else if (waiting) "Hazırlanıyor…  •  Listeyi aç" else "Listeyi aç"
             add(parent, button(label) {
-                if (newest) openNewestLibrary(destination) else go(destination)
-            }.apply { tag = "focus:empty:$destination" }, bottom = 14)
+                if (allAction != null) allAction() else if (newest) openNewestLibrary(destination) else go(destination)
+            }.apply { tag = "focus:empty:$shelfKey" }, bottom = 14)
             return
         }
         val strip = row().apply {
@@ -895,12 +1232,13 @@ class MainActivity : AppCompatActivity() {
         }
         items.forEach { media ->
             val poster = media.kind != Kind.LIVE
-            val itemWidth = if (poster) (if (isTv) 126 else 113) else (if (isTv) 184 else 158)
+            val itemWidth = if (resume) (if (isTv) 196 else 151)
+                else if (poster) (if (isTv) 126 else 105) else (if (isTv) 184 else 158)
             val item = col().apply {
                 background = selector(PANEL, 12)
                 setPadding(dp(5), dp(5), dp(5), dp(8))
                 isFocusable = true; isClickable = true
-                tag = "focus:shelf:$destination:${media.id}"
+                tag = "focus:shelf:$shelfKey:${media.id}"
                 contentDescription = media.title
                 setOnClickListener {
                     if (resume) resumeEntry(media)
@@ -933,14 +1271,16 @@ class MainActivity : AppCompatActivity() {
                     .apply { setMargins(dp(5), 0, 0, dp(5)) })
             }
             loadImage(picture, artwork(media))
-            add(item, art, -1, dp(if (poster) (if (isTv) 163 else 149) else (if (isTv) 98 else 84)), 6)
+            add(item, art, -1, dp(if (resume) (if (isTv) 104 else 79)
+                else if (poster) (if (isTv) 163 else 135) else (if (isTv) 98 else 84)), 5)
             val titleText = if (poster) MovieInfo.basic(media).title.ifBlank { media.title } else media.title
             add(item, txt(titleText, 13, WHITE, true).apply {
-                minLines = 2; maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+                minLines = if (resume) 1 else 2; maxLines = if (resume) 1 else 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
                 setPadding(dp(3), 0, dp(3), 0)
             })
             val entry = if (resume) watchEntries[media.id] else null
-            val sub = entry?.label() ?: if (poster) {
+            val sub = entry?.remainingLabel() ?: entry?.label() ?: if (poster) {
                 val detail = movieInfoCache[media.id]?.second ?: MovieInfo.basic(media)
                 listOfNotNull(if (!newest) release.year?.toString() else if (release.year == null) "Yıl bilinmiyor" else null,
                     ProviderScore.parse(detail.providerRating)?.let { "★ ${it.normalizedText()}" })
@@ -952,7 +1292,9 @@ class MainActivity : AppCompatActivity() {
                 maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
                 setPadding(dp(3), 0, dp(3), 0)
             })
-            entry?.percent()?.let { pct -> add(item, watchBar().apply { progress = pct }, -1, dp(5)) }
+            entry?.percent()?.let { pct -> add(item, watchBar().apply { progress = pct
+                progressTintList = android.content.res.ColorStateList.valueOf(LAVENDER)
+            }, -1, dp(5)) }
             strip.addView(item, LinearLayout.LayoutParams(dp(itemWidth), -2).apply { marginEnd = dp(9) })
         }
         add(parent, horizontal, bottom = 14)
@@ -1134,6 +1476,8 @@ class MainActivity : AppCompatActivity() {
         homeOrderJob?.cancel(); homeOrderJob = null
         pendingReleaseOrders.values.forEach { it.task.cancel() }
         pendingReleaseOrders.clear(); releaseOrders.clear()
+        homeRated = null
+        globalSearchDialog?.dismiss()
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         homeHeroIndex = 0
         catalogSearchJob?.cancel()
@@ -1189,12 +1533,53 @@ class MainActivity : AppCompatActivity() {
         return sorted
     }
 
+    private fun readyHomeRated(films: List<Media>?, shows: List<Media>?, year: Int): List<Media>? {
+        val saved = homeRated ?: return null
+        return saved.items.takeIf { saved.films === films && saved.shows === shows &&
+            saved.revision == detailsRevision && saved.year == year }
+    }
+
+    private suspend fun bestHomeRated(films: List<Media>?, shows: List<Media>?,
+                                      details: Map<String, MovieInfo>, year: Int): List<Media> =
+        withContext(Dispatchers.Default) {
+            data class Rated(val media: Media, val score: Double, val release: ProviderRelease, val ordinal: Int)
+            val releaseComparator = newestReleaseComparator(year)
+            val comparator = compareByDescending<Rated> { it.score }
+                .thenComparator { a, b -> releaseComparator.compare(a.release, b.release) }
+                .thenBy { it.ordinal }
+            // Keep only fourteen results in memory; no requests for individual titles.
+            val top = java.util.PriorityQueue<Rated>(14, comparator.reversed())
+            var offset = 0
+            for (list in listOf(films.orEmpty(), shows.orEmpty())) {
+                list.forEachIndexed { index, media ->
+                    if (index % 256 == 0) ensureActive()
+                    if (media.kind == Kind.LIVE || media.kind == Kind.EPISODE) return@forEachIndexed
+                    val score = ProviderScore.parse((details[media.id] ?: media.metadata)?.providerRating)
+                        ?.normalized ?: return@forEachIndexed
+                    if (score < 8.0 || hiddenPreviewWords.containsMatchIn(searchKey(media.category + " " + media.title)))
+                        return@forEachIndexed
+                    val release = providerRelease(media, details[media.id])
+                    if (release.year != null && release.year > year) return@forEachIndexed
+                    val item = Rated(media, score, release, offset + index)
+                    if (top.size < 14) top.add(item)
+                    else if (comparator.compare(item, top.peek()) < 0) {
+                        top.poll(); top.add(item)
+                    }
+                }
+                offset += list.size
+            }
+            top.toList().sortedWith(comparator).map { it.media }.distinctBy { it.id }
+        }
+
     private fun prepareHomeReleaseOrders(year: Int) {
         val wanted = listOf(Kind.MOVIE, Kind.SERIES).mapNotNull { kind ->
             val snapshot = cache[kind] ?: return@mapNotNull null
             if (readyReleaseOrder(kind, snapshot, year) != null) null else kind to snapshot
         }
-        if (wanted.isEmpty()) return
+        val films = cache[Kind.MOVIE]
+        val shows = cache[Kind.SERIES]
+        val wantRated = (films != null || shows != null) && readyHomeRated(films, shows, year) == null
+        if (wanted.isEmpty() && !wantRated) return
         val session = generation
         val revision = detailsRevision
         val details = movieInfoCache.mapValues { it.value.second }
@@ -1204,6 +1589,12 @@ class MainActivity : AppCompatActivity() {
                     if (generation != session || page != Page.HOME || playing != null ||
                         cache[kind] !== snapshot || detailsRevision != revision) return@launch
                     getReleaseOrder(kind, snapshot, revision, year, details, session)
+                }
+                if (wantRated) {
+                    val rated = bestHomeRated(films, shows, details, year)
+                    if (generation == session && detailsRevision == revision &&
+                        cache[Kind.MOVIE] === films && cache[Kind.SERIES] === shows)
+                        homeRated = HomeRated(films, shows, revision, year, rated)
                 }
                 if (generation == session && page == Page.HOME && playing == null &&
                     revision == detailsRevision && wanted.all { (kind, snapshot) ->
@@ -1707,7 +2098,7 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.6").build())
+                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.7").build())
                     .execute().use { response ->
                         val body = response.body ?: return@use
                         if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -1857,6 +2248,7 @@ class MainActivity : AppCompatActivity() {
                 if (token == generation && source == selected) {
                     catalogJobs.remove(key)
                     renderVisible()
+                    refreshGlobalSearch?.invoke()
                     resumeLastLiveIfNeeded(key)
                 }
             }
@@ -2025,7 +2417,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.6", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.7", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -4635,6 +5027,7 @@ class MainActivity : AppCompatActivity() {
         homeHeroTask?.let(handler::removeCallbacks)
         homeHeroTask = null
         homeLoadJob?.cancel()
+        globalSearchDialog?.dismiss()
         pairDialog?.dismiss()
         pairConfirmation?.dismiss()
         pairJob?.cancel()
