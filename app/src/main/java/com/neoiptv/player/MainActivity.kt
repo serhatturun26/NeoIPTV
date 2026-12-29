@@ -167,12 +167,10 @@ class MainActivity : AppCompatActivity() {
     private var homeHeroIndex = 0
     private var homeHeroTask: Runnable? = null
     private var homeLoadJob: Job? = null
-    private var homeOrderJob: Job? = null
-    private data class HomeRated(
-        val films: List<Media>?, val shows: List<Media>?, val revision: Long,
-        val year: Int, val items: List<Media>
-    )
-    private var homeRated: HomeRated? = null
+    private var homePreviewReadJob: Job? = null
+    private val homePreviews = mutableMapOf<Kind, StoredHomeShelf>()
+    private data class HomeShelfWork(val snapshot: List<Media>, val savedAt: Long, val year: Int, val job: Job)
+    private val homeShelfJobs = mutableMapOf<Kind, HomeShelfWork>()
     private var globalSearchDialog: Dialog? = null
     private var refreshGlobalSearch: (() -> Unit)? = null
     private data class ReadyReleaseOrder(
@@ -531,7 +529,6 @@ class MainActivity : AppCompatActivity() {
         val oldY = if (sameHome) homeScroll?.scrollY ?: 0 else 0
         val focusKey = if (sameHome && isTv) (currentFocus?.tag as? String)?.takeIf { it.startsWith("focus:") } else null
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
-        homeOrderJob?.cancel(); homeOrderJob = null
         homeScroll = null
         catalogSearchJob?.cancel()
         syncVisibleStatus()
@@ -675,13 +672,14 @@ class MainActivity : AppCompatActivity() {
         // Only real items from the active account. Avoid unsolicited adult
         // promotion on the dashboard; the library itself remains unchanged.
         val year = currentReleaseYear()
-        val movieSnapshot = cache[Kind.MOVIE]
-        val seriesSnapshot = cache[Kind.SERIES]
-        val movieOrder = movieSnapshot?.let { readyReleaseOrder(Kind.MOVIE, it, year) }
-        val seriesOrder = seriesSnapshot?.let { readyReleaseOrder(Kind.SERIES, it, year) }
-        val movies = homeLatestItems(movieOrder.orEmpty(), year, 14)
-        val shows = homeLatestItems(seriesOrder.orEmpty(), year, 14)
-        val live = dashboardItems(cache[Kind.LIVE].orEmpty(), 14)
+        ensureHomePreviewRead()
+        listOf(Kind.MOVIE, Kind.SERIES).forEach { kind ->
+            cache[kind]?.let { ensureHomeShelf(kind, it, catalogSavedAt[catalogKey(kind)] ?: 0L, year) }
+        }
+        val movieShelf = homePreviews[Kind.MOVIE]
+        val seriesShelf = homePreviews[Kind.SERIES]
+        val movies = movieShelf?.newest.orEmpty()
+        val shows = seriesShelf?.newest.orEmpty()
         if (isTv) {
             val top = row()
             top.addView(txt("Ana sayfa", 21, WHITE, true), LinearLayout.LayoutParams(0, -2, 1f))
@@ -693,9 +691,7 @@ class MainActivity : AppCompatActivity() {
         }
         val featured = (movies.filter { artwork(it).toHttpUrlOrNull() != null }.take(3) +
             shows.filter { artwork(it).toHttpUrlOrNull() != null }.take(3)).distinctBy { it.id }
-        val heroItems = featured.ifEmpty {
-            (movies.take(2) + shows.take(2)).ifEmpty { live.take(4) }
-        }
+        val heroItems = featured.ifEmpty { movies.take(2) + shows.take(2) }
         if (heroItems.isNotEmpty()) {
             val hero = cinemaHero(heroItems)
             add(inner, hero, bottom = 8)
@@ -706,7 +702,7 @@ class MainActivity : AppCompatActivity() {
                     intArrayOf(PANEL2, BG)).apply { cornerRadius = dp(18).toFloat() }
             }
             add(banner, txt("Yayınların", if (isTv) 26 else 22, WHITE, true), bottom = 6)
-            add(banner, txt(if (busy || catalogJobs.isNotEmpty()) "Yayınların hazırlanıyor…" else "Yayın kataloğunu keşfet.", 14, MUTED), bottom = 14)
+            add(banner, txt("Canlı TV, film ve dizilerine ulaş.", 14, MUTED), bottom = 14)
             add(banner, heroButton("▶ Canlı TV") { go(Page.LIVE) })
             add(inner, banner, bottom = 9)
         }
@@ -738,18 +734,19 @@ class MainActivity : AppCompatActivity() {
         val knownShows = shows.any { providerRelease(it, movieInfoCache[it.id]?.second).year != null }
         val currentMovies = movies.firstOrNull()?.let { providerRelease(it, movieInfoCache[it.id]?.second).year } == year
         val currentShows = shows.firstOrNull()?.let { providerRelease(it, movieInfoCache[it.id]?.second).year } == year
-        shelf(inner, if (currentMovies) "$year · En yeni filmler" else if (knownMovies || movieOrder == null)
+        shelf(inner, if (currentMovies) "$year · En yeni filmler" else if (knownMovies || movieShelf == null)
             "En yeni filmler" else "Filmler",
-            Page.MOVIES, movies, newest = true, sorting = movieSnapshot != null && movieOrder == null)
-        shelf(inner, if (currentShows) "$year · En yeni diziler" else if (knownShows || seriesOrder == null)
+            Page.MOVIES, movies, newest = true, sorting = movieShelf == null && cache.containsKey(Kind.MOVIE),
+            previewReady = movieShelf != null)
+        shelf(inner, if (currentShows) "$year · En yeni diziler" else if (knownShows || seriesShelf == null)
             "En yeni diziler" else "Diziler",
-            Page.SERIES, shows, newest = true, sorting = seriesSnapshot != null && seriesOrder == null)
-        val rated = readyHomeRated(movieSnapshot, seriesSnapshot, year)
-        if (!rated.isNullOrEmpty()) {
+            Page.SERIES, shows, newest = true, sorting = seriesShelf == null && cache.containsKey(Kind.SERIES),
+            previewReady = seriesShelf != null)
+        val rated = combinedHomeRated(year)
+        if (rated.isNotEmpty()) {
             shelf(inner, "Yüksek puanlı içerikler", Page.MOVIES, rated,
                 allAction = { showGlobalSearch("puan:8", LibrarySort.SCORE_DESC, ratedOnly = true) }, shelfKey = "rated")
         }
-        prepareHomeReleaseOrders(year)
         scheduleDashboardLoads()
     }
 
@@ -1010,16 +1007,13 @@ class MainActivity : AppCompatActivity() {
         return card
     }
 
-    private fun homeLatestItems(items: List<Media>, year: Int, limit: Int): List<Media> =
-        items.asSequence().filter { media ->
-            val actual = providerRelease(media, movieInfoCache[media.id]?.second).year
-            actual == null || actual <= year
-        }.filter(::homeSuitable).distinctBy { it.id }.take(limit).toList()
-
     private val hiddenPreviewWords = Regex("(^| )(adult|xxx|porno|porn|erotik|erotic|yetişkin|yetiskin|18 plus|18plus|18)( |$)")
     private fun homeSuitable(media: Media): Boolean {
         if (!canView(media)) return false
-        return !hiddenPreviewWords.containsMatchIn(searchKey(media.category + " " + media.title))
+        val key = searchKey(media.category + " " + media.title)
+        if (media.kind == Kind.LIVE && listOf("customer portal", "musteri paneli", "screen saver").any { key.contains(it) })
+            return false
+        return !hiddenPreviewWords.containsMatchIn(key)
     }
 
     private fun dashboardItems(items: List<Media>, limit: Int): List<Media> =
@@ -1098,16 +1092,18 @@ class MainActivity : AppCompatActivity() {
         add(info, facts, bottom = 7)
         var index = homeHeroIndex.coerceIn(0, items.lastIndex)
         val actions = row()
-        val play = heroButton("▶ İzle") { openMedia(items[index]) }.apply {
+        val play = heroButton("▶ İzle") { resolveHomeMedia(items[index])?.let { openMedia(it) } }.apply {
             tag = "focus:hero:play"; minHeight = dp(40); maxLines = 1
         }
         val infoButton = button("Bilgi") {
-            val current = items[index]
-            if (current.kind == Kind.LIVE) showEpg(current) else cinemaDetails(current)
+            val current = resolveHomeMedia(items[index])
+            if (current != null) {
+                if (current.kind == Kind.LIVE) showEpg(current) else cinemaDetails(current)
+            }
         }.apply {
             tag = "focus:hero:info"; maxLines = 1; minHeight = dp(40)
         }
-        val favorite = button("☆") { toggleFavorite(items[index]) }.apply {
+        val favorite = button("☆") { resolveHomeMedia(items[index])?.let { toggleFavorite(it) } }.apply {
             tag = "focus:hero:favorite"
             setPadding(dp(4), dp(4), dp(4), dp(4)); minHeight = dp(40)
         }
@@ -1197,7 +1193,8 @@ class MainActivity : AppCompatActivity() {
     private fun shelf(parent: LinearLayout, title: String, destination: Page,
                       items: List<Media>, resume: Boolean = false,
                       newest: Boolean = false, sorting: Boolean = false,
-                      allAction: (() -> Unit)? = null, shelfKey: String = destination.name) {
+                      allAction: (() -> Unit)? = null, shelfKey: String = destination.name,
+                      previewReady: Boolean = false) {
         val header = row()
         header.addView(txt(title, if (isTv) 21 else 19, WHITE, true),
             LinearLayout.LayoutParams(0, -2, 1f))
@@ -1214,7 +1211,7 @@ class MainActivity : AppCompatActivity() {
                 Page.SERIES -> Kind.SERIES; else -> null }
             val waiting = key != null && (catalogJobs.containsKey(catalogKey(key)) ||
                 (source != null && !cache.containsKey(key) && catalogErrors[catalogKey(key)] == null))
-            val label = if (sorting) "Yayın tarihine göre sıralanıyor…" else if (waiting) "Hazırlanıyor…  •  Listeyi aç" else "Listeyi aç"
+            val label = if (previewReady) "Listeyi aç" else if (sorting || waiting) "İlk yükleme…  •  Listeyi aç" else "Listeyi aç"
             add(parent, button(label) {
                 if (allAction != null) allAction() else if (newest) openNewestLibrary(destination) else go(destination)
             }.apply { tag = "focus:empty:$shelfKey" }, bottom = 14)
@@ -1242,10 +1239,14 @@ class MainActivity : AppCompatActivity() {
                 contentDescription = media.title
                 setOnClickListener {
                     if (resume) resumeEntry(media)
-                    else if (media.kind == Kind.LIVE) openMedia(media)
-                    else cinemaDetails(media)
+                    else resolveHomeMedia(media)?.let { current ->
+                        if (current.kind == Kind.LIVE) openMedia(current) else cinemaDetails(current)
+                    }
                 }
-                setOnLongClickListener { mediaOptions(media); true }
+                setOnLongClickListener {
+                    if (resume) mediaOptions(media) else resolveHomeMedia(media)?.let { mediaOptions(it) }
+                    true
+                }
             }
             val art = FrameLayout(this).apply { background = shape(PANEL2, 8); clipToOutline = true }
             val placeholder = txt(if (poster) "▶" else "TV", 23, LAVENDER, true).apply { gravity = Gravity.CENTER }
@@ -1473,10 +1474,11 @@ class MainActivity : AppCompatActivity() {
         flushRecent()
         generation++
         homeLoadJob?.cancel(); homeLoadJob = null
-        homeOrderJob?.cancel(); homeOrderJob = null
         pendingReleaseOrders.values.forEach { it.task.cancel() }
         pendingReleaseOrders.clear(); releaseOrders.clear()
-        homeRated = null
+        homePreviewReadJob?.cancel(); homePreviewReadJob = null
+        homeShelfJobs.values.forEach { it.job.cancel() }
+        homeShelfJobs.clear(); homePreviews.clear()
         globalSearchDialog?.dismiss()
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         homeHeroIndex = 0
@@ -1506,11 +1508,6 @@ class MainActivity : AppCompatActivity() {
         pendingReleaseOrders.remove(kind)?.task?.cancel()
     }
 
-    private fun readyReleaseOrder(kind: Kind, snapshot: List<Media>, year: Int): List<Media>? {
-        val ready = releaseOrders[kind] ?: return null
-        return ready.items.takeIf { ready.snapshot === snapshot && ready.revision == detailsRevision && ready.year == year }
-    }
-
     private suspend fun getReleaseOrder(kind: Kind, snapshot: List<Media>, revision: Long,
                                         year: Int, details: Map<String, MovieInfo>, session: Long): List<Media> {
         val ready = releaseOrders[kind]
@@ -1533,75 +1530,128 @@ class MainActivity : AppCompatActivity() {
         return sorted
     }
 
-    private fun readyHomeRated(films: List<Media>?, shows: List<Media>?, year: Int): List<Media>? {
-        val saved = homeRated ?: return null
-        return saved.items.takeIf { saved.films === films && saved.shows === shows &&
-            saved.revision == detailsRevision && saved.year == year }
+    private fun ensureHomePreviewRead(): Job? {
+        val profile = source ?: return null
+        homePreviewReadJob?.let { return it }
+        val session = generation
+        val task = lifecycleScope.launch(start = CoroutineStart.LAZY) {
+            for (kind in listOf(Kind.MOVIE, Kind.SERIES)) {
+                val shelf = withContext(Dispatchers.IO) { catalogStore.readHome(profile, kind) }
+                if (session != generation || source != profile) return@launch
+                if (shelf != null && !homePreviews.containsKey(kind)) {
+                    homePreviews[kind] = shelf
+                    if (page == Page.HOME && playing == null) render()
+                }
+            }
+        }
+        homePreviewReadJob = task
+        task.start()
+        return task
     }
 
-    private suspend fun bestHomeRated(films: List<Media>?, shows: List<Media>?,
-                                      details: Map<String, MovieInfo>, year: Int): List<Media> =
+    // Find only the visible fourteen newest and fourteen best-rated items.
+    // Sorting 50k+ catalog rows is reserved for opening the actual library.
+    private suspend fun buildHomeShelf(items: List<Media>, savedAt: Long, year: Int): StoredHomeShelf =
         withContext(Dispatchers.Default) {
-            data class Rated(val media: Media, val score: Double, val release: ProviderRelease, val ordinal: Int)
-            val releaseComparator = newestReleaseComparator(year)
-            val comparator = compareByDescending<Rated> { it.score }
-                .thenComparator { a, b -> releaseComparator.compare(a.release, b.release) }
-                .thenBy { it.ordinal }
-            // Keep only fourteen results in memory; no requests for individual titles.
-            val top = java.util.PriorityQueue<Rated>(14, comparator.reversed())
-            var offset = 0
-            for (list in listOf(films.orEmpty(), shows.orEmpty())) {
-                list.forEachIndexed { index, media ->
-                    if (index % 256 == 0) ensureActive()
-                    if (media.kind == Kind.LIVE || media.kind == Kind.EPISODE) return@forEachIndexed
-                    val score = ProviderScore.parse((details[media.id] ?: media.metadata)?.providerRating)
-                        ?.normalized ?: return@forEachIndexed
-                    if (score < 8.0 || hiddenPreviewWords.containsMatchIn(searchKey(media.category + " " + media.title)))
-                        return@forEachIndexed
-                    val release = providerRelease(media, details[media.id])
-                    if (release.year != null && release.year > year) return@forEachIndexed
-                    val item = Rated(media, score, release, offset + index)
-                    if (top.size < 14) top.add(item)
-                    else if (comparator.compare(item, top.peek()) < 0) {
-                        top.poll(); top.add(item)
+            data class Entry(val media: Media, val release: ProviderRelease, val score: Double, val order: Int)
+            val releaseOrder = newestReleaseComparator(year)
+            val newestOrder = Comparator<Entry> { a, b ->
+                val compare = releaseOrder.compare(a.release, b.release)
+                if (compare != 0) compare else a.order.compareTo(b.order)
+            }
+            val ratedOrder = Comparator<Entry> { a, b ->
+                val score = b.score.compareTo(a.score)
+                if (score != 0) score else newestOrder.compare(a, b)
+            }
+            val limit = StoredHomeShelf.LIMIT
+            val newest = java.util.PriorityQueue<Entry>(limit, newestOrder.reversed())
+            val rated = java.util.PriorityQueue<Entry>(limit, ratedOrder.reversed())
+            fun keep(queue: java.util.PriorityQueue<Entry>, order: Comparator<Entry>, entry: Entry) {
+                if (queue.size < limit) queue.add(entry)
+                else {
+                    val worst = queue.peek() ?: return
+                    if (order.compare(entry, worst) < 0) {
+                        queue.poll()
+                        queue.add(entry)
                     }
                 }
-                offset += list.size
             }
-            top.toList().sortedWith(comparator).map { it.media }.distinctBy { it.id }
+            items.forEachIndexed { index, media ->
+                if (index % 256 == 0) ensureActive()
+                if (media.kind == Kind.LIVE) return@forEachIndexed
+                val release = providerRelease(media, media.metadata)
+                val releaseYear = release.year
+                if (releaseYear != null && releaseYear > year) return@forEachIndexed
+                if (hiddenPreviewWords.containsMatchIn(searchKey(media.category + " " + media.title)))
+                    return@forEachIndexed
+                val score = if (media.kind == Kind.EPISODE) 0.0
+                    else (ProviderScore.parse(media.metadata?.providerRating)?.normalized ?: 0.0)
+                val entry = Entry(media, release, score, index)
+                keep(newest, newestOrder, entry)
+                if (score >= 8.0) keep(rated, ratedOrder, entry)
+            }
+            ensureActive()
+            StoredHomeShelf(savedAt, year,
+                newest.toList().sortedWith(newestOrder).map { it.media }.distinctBy { it.id },
+                rated.toList().sortedWith(ratedOrder).map { it.media }.distinctBy { it.id })
         }
 
-    private fun prepareHomeReleaseOrders(year: Int) {
-        val wanted = listOf(Kind.MOVIE, Kind.SERIES).mapNotNull { kind ->
-            val snapshot = cache[kind] ?: return@mapNotNull null
-            if (readyReleaseOrder(kind, snapshot, year) != null) null else kind to snapshot
-        }
-        val films = cache[Kind.MOVIE]
-        val shows = cache[Kind.SERIES]
-        val wantRated = (films != null || shows != null) && readyHomeRated(films, shows, year) == null
-        if (wanted.isEmpty() && !wantRated) return
+    private fun ensureHomeShelf(kind: Kind, items: List<Media>, savedAt: Long, year: Int) {
+        if (kind !in listOf(Kind.MOVIE, Kind.SERIES) || savedAt <= 0L) return
+        val selected = source ?: return
+        val existing = homePreviews[kind]
+        if (existing != null && existing.savedAt == savedAt && existing.year == year) return
+        val old = homeShelfJobs[kind]
+        if (old != null && old.snapshot === items && old.savedAt == savedAt &&
+            old.year == year && old.job.isActive) return
+        old?.job?.cancel()
+        val read = ensureHomePreviewRead()
         val session = generation
-        val revision = detailsRevision
-        val details = movieInfoCache.mapValues { it.value.second }
-        homeOrderJob = lifecycleScope.launch {
+        val task = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
-                for ((kind, snapshot) in wanted) {
-                    if (generation != session || page != Page.HOME || playing != null ||
-                        cache[kind] !== snapshot || detailsRevision != revision) return@launch
-                    getReleaseOrder(kind, snapshot, revision, year, details, session)
-                }
-                if (wantRated) {
-                    val rated = bestHomeRated(films, shows, details, year)
-                    if (generation == session && detailsRevision == revision &&
-                        cache[Kind.MOVIE] === films && cache[Kind.SERIES] === shows)
-                        homeRated = HomeRated(films, shows, revision, year, rated)
-                }
-                if (generation == session && page == Page.HOME && playing == null &&
-                    revision == detailsRevision && wanted.all { (kind, snapshot) ->
-                        readyReleaseOrder(kind, snapshot, year) != null
-                    }) render()
+                // A previous blocking write completes before the same shelf is replaced.
+                old?.job?.join()
+                read?.join()
+                if (session != generation || selected != source || cache[kind] !== items) return@launch
+                val fromDisk = homePreviews[kind]
+                if (fromDisk != null && fromDisk.savedAt == savedAt && fromDisk.year == year) return@launch
+                val shelf = buildHomeShelf(items, savedAt, year)
+                if (session != generation || selected != source || cache[kind] !== items ||
+                    catalogSavedAt[catalogKey(kind)] != savedAt) return@launch
+                // Persist only the small shelf before publishing it. An immediate
+                // exit after it appears can then reuse it on the next launch.
+                withContext(Dispatchers.IO) { catalogStore.writeHome(selected, kind, shelf) }
+                if (session != generation || selected != source || cache[kind] !== items ||
+                    catalogSavedAt[catalogKey(kind)] != savedAt) return@launch
+                homePreviews[kind] = shelf
+                if (page == Page.HOME && playing == null) render()
             } catch (e: CancellationException) { throw e }
-              catch (_: Exception) { /* Keep the dashboard usable; opening the catalog can retry sorting. */ }
+              catch (_: Exception) { /* Keep the last good dashboard available. */ }
+        }
+        homeShelfJobs[kind] = HomeShelfWork(items, savedAt, year, task)
+        task.start()
+    }
+
+    private fun combinedHomeRated(year: Int): List<Media> {
+        val releaseOrder = newestReleaseComparator(year)
+        val scores = (homePreviews[Kind.MOVIE]?.rated.orEmpty() + homePreviews[Kind.SERIES]?.rated.orEmpty())
+            .distinctBy { it.id }.mapNotNull { media ->
+                val score = ProviderScore.parse(media.metadata?.providerRating)?.normalized
+                if (score == null || score < 8.0) null else Triple(media, score, providerRelease(media, media.metadata))
+            }
+        return scores.sortedWith(Comparator { a, b ->
+            val cmp = b.second.compareTo(a.second)
+            if (cmp != 0) cmp else releaseOrder.compare(a.third, b.third)
+        }).take(StoredHomeShelf.LIMIT).map { it.first }
+    }
+
+    private fun resolveHomeMedia(media: Media): Media? {
+        val kind = if (media.kind == Kind.EPISODE && source?.xtream == false) Kind.SERIES else media.kind
+        val latest = cache[kind] ?: return media
+        val shelf = homePreviews[kind]
+        if (shelf != null && shelf.savedAt == catalogSavedAt[catalogKey(kind)]) return media
+        return latest.firstOrNull { it.id == media.id } ?: run {
+            toast("Bu içerik artık güncel listede yok."); null
         }
     }
 
@@ -2098,21 +2148,29 @@ class MainActivity : AppCompatActivity() {
         images.execute {
             var decoded: Bitmap? = null
             try {
-                api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.7").build())
-                    .execute().use { response ->
-                        val body = response.body ?: return@use
-                        if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
-                        val buffer = body.source()
-                        if (buffer.request(3L * 1024 * 1024 + 1)) return@use
-                        val bytes = buffer.readByteArray()
-                        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-                        if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || bounds.outWidth > 20000 || bounds.outHeight > 20000) return@use
-                        var sample = 1
-                        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 850) sample *= 2
-                        decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
-                            BitmapFactory.Options().apply { inSampleSize = sample })
-                    }
+                fun decode(bytes: ByteArray): Bitmap? {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    if (bounds.outWidth <= 0 || bounds.outHeight <= 0 ||
+                        bounds.outWidth > 20000 || bounds.outHeight > 20000) return null
+                    var sample = 1
+                    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 850) sample *= 2
+                    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+                        BitmapFactory.Options().apply { inSampleSize = sample })
+                }
+                ArtworkStore.read(applicationContext, address)?.let { decoded = decode(it) }
+                if (decoded == null) {
+                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.8").build())
+                        .execute().use { response ->
+                            val body = response.body ?: return@use
+                            if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
+                            val buffer = body.source()
+                            if (buffer.request(3L * 1024 * 1024 + 1)) return@use
+                            val bytes = buffer.readByteArray()
+                            decoded = decode(bytes)
+                            if (decoded != null) ArtworkStore.write(applicationContext, address, bytes)
+                        }
+                }
             } catch (_: Exception) { /* Artwork is optional. */ }
             finally {
                 val ready = decoded
@@ -2162,9 +2220,10 @@ class MainActivity : AppCompatActivity() {
         cache.putAll(prepared.lists)
         if (prepared.live != null) liveIndex = prepared.live
         catalogSavedAt[key] = prepared.snapshot.savedAt
-        prepared.lists.keys.forEach {
-            invalidateSearchIndex(it.name)
-            invalidateReleaseOrder(it)
+        prepared.lists.forEach { (kind, items) ->
+            invalidateSearchIndex(kind.name)
+            invalidateReleaseOrder(kind)
+            ensureHomeShelf(kind, items, prepared.snapshot.savedAt, currentReleaseYear())
         }
     }
 
@@ -2181,7 +2240,8 @@ class MainActivity : AppCompatActivity() {
         fun renderVisible() {
             val visible = visibleCatalogKind()
             if (visible != null && catalogKey(visible) == key) render()
-            else if (page == Page.HOME && key != Kind.LIVE && !catalogJobs.containsKey(key)) render()
+            else if (page == Page.HOME && key != Kind.LIVE && !catalogJobs.containsKey(key) &&
+                !homePreviews.containsKey(key) && !cache.containsKey(key)) render()
         }
         if (catalogJobs.containsKey(key)) {
             if (display) render()
@@ -2222,12 +2282,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (!force && cache.containsKey(kind) && freshCatalog(key)) return@launch
                 catalogAttempts[key] = SystemClock.elapsedRealtime()
-                val (prepared, saved) = withContext(Dispatchers.IO) {
+                val prepared = withContext(Dispatchers.IO) {
                     val items = if (selected.xtream) api.load(selected, key)
                         else api.playlist(selected)
                     val snapshot = StoredCatalog(System.currentTimeMillis(), items)
-                    val result = prepareCatalog(selected, key, snapshot)
-                    result to catalogStore.write(selected, key, snapshot)
+                    prepareCatalog(selected, key, snapshot)
                 }
                 if (token != generation || source != selected) return@launch
                 installCatalog(key, prepared)
@@ -2235,6 +2294,11 @@ class MainActivity : AppCompatActivity() {
                     movieInfoCache.clear()
                     detailsRevision++
                 }
+                renderVisible()
+                refreshGlobalSearch?.invoke()
+                resumeLastLiveIfNeeded(key)
+                val saved = withContext(Dispatchers.IO) { catalogStore.write(selected, key, prepared.snapshot) }
+                if (token != generation || source != selected) return@launch
                 if (!saved) catalogErrors[key] =
                     "Liste açıldı ancak cihazda saklanamadı; sonraki açılışta tekrar yüklenebilir."
             } catch (e: CancellationException) { throw e }
@@ -2417,7 +2481,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.7", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.8", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -3921,7 +3985,6 @@ class MainActivity : AppCompatActivity() {
     private fun startPlayer(requestedMedia: Media, position: Long) {
         val media = enrichedEpisode(requestedMedia)
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
-        homeOrderJob?.cancel(); homeOrderJob = null
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         rememberBrowse()
         catalogSearchJob?.cancel()
@@ -5027,6 +5090,8 @@ class MainActivity : AppCompatActivity() {
         homeHeroTask?.let(handler::removeCallbacks)
         homeHeroTask = null
         homeLoadJob?.cancel()
+        homePreviewReadJob?.cancel()
+        homeShelfJobs.values.forEach { it.job.cancel() }
         globalSearchDialog?.dismiss()
         pairDialog?.dismiss()
         pairConfirmation?.dismiss()
