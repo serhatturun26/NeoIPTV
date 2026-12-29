@@ -1,4 +1,4 @@
-name: Build Neo IPTV 4.6 APK
+name: Build Neo IPTV 4.7 APK
 
 on:
   push:
@@ -56,6 +56,6 @@ jobs:
           exit 1
       - uses: actions/upload-artifact@v4
         with:
-          name: Neo-IPTV-4.6-APK
+          name: Neo-IPTV-4.7-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
