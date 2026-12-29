@@ -11,8 +11,8 @@ android {
         applicationId = "com.neoiptv.player"
         minSdk = 23
         targetSdk = 34
-        versionCode = 20
-        versionName = "4.7"
+        versionCode = 21
+        versionName = "4.8"
         manifestPlaceholders["neoLabel"] = "NEO IPTV"
     }
     buildTypes {
