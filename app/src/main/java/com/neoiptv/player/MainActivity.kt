@@ -29,6 +29,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
@@ -217,6 +218,11 @@ class MainActivity : AppCompatActivity() {
     private var notice = ""
     private var query = ""
     private var category = "Tümü"
+    private var vlcLaunchToken: String? = null
+    private var manualExoSession = false
+    private val vlcPlaybackLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { handleVlcReturn() }
     private var player: ExoPlayer? = null
     private var playing: Media? = null
     private var playerStatus: TextView? = null
@@ -529,7 +535,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render() {
-        if (playing != null || isFinishing || isDestroyed) return
+        if (playing != null || vlcLaunchToken != null || isFinishing || isDestroyed) return
         rememberBrowse()
         val sameHome = page == Page.HOME && renderedPage == Page.HOME && renderedGeneration == generation
         val oldY = if (sameHome) homeScroll?.scrollY ?: 0 else 0
@@ -1312,7 +1318,7 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleDashboardLoads() {
         val selected = source ?: return
         if (!selected.xtream || !foreground || launchLastChannel || page != Page.HOME ||
-            playing != null || homeLoadJob?.isActive == true) return
+            playing != null || vlcLaunchToken != null || homeLoadJob?.isActive == true) return
         val wanted = listOf(Kind.MOVIE, Kind.SERIES).filter { kind ->
             if (cache.containsKey(kind)) false else {
                 val last = catalogAttempts[kind]
@@ -2166,7 +2172,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 ArtworkStore.read(applicationContext, address)?.let { decoded = decode(it) }
                 if (decoded == null) {
-                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.9").build())
+                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/5.0").build())
                         .execute().use { response ->
                             val body = response.body ?: return@use
                             if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -2198,7 +2204,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshDueCatalogs() {
-        if (source == null || playing != null || !foreground) return
+        if (source == null || playing != null || vlcLaunchToken != null || !foreground) return
         // Refresh only catalogs which have been opened in this session.
         // M3U uses one shared catalog, while Xtream uses one per media kind.
         cache.keys.map { catalogKey(it) }.distinct().forEach { key ->
@@ -2441,8 +2447,20 @@ class MainActivity : AppCompatActivity() {
         }
         gap(inner, 8)
         line(inner, "Oynatma", 18); gap(inner, 8)
-        option("Decoder modu", settings.decoder.shortLabel,
-            "Tekli oynatıcı: otomatik, standart, uyumlu veya yazılım öncelikli.") {
+        option("Oynatma motoru", settings.engine.shortLabel,
+            "Otomatik: codec hatasında LibVLC yazılım motoruna geçer.") {
+            val values = NeoEngine.values()
+            choices("Oynatma motoru", values.map { it.label }.toTypedArray(), values.indexOf(settings.engine)) {
+                settings.engine = values[it]
+            }
+        }
+        option("LibVLC donanım hızlandırma", if (settings.vlcHardware) "Açık" else "Kapalı",
+            "Eski TV Box için kapalı önerilir. Otomatik codec geçişi yazılımla başlar.") {
+            settings.vlcHardware = !settings.vlcHardware
+            render()
+        }
+        option("ExoPlayer decoder modu", settings.decoder.shortLabel,
+            "ExoPlayer: otomatik, standart, uyumlu veya yazılım öncelikli.") {
             val values = NeoDecoder.values()
             choices("Decoder modu", values.map { it.label }.toTypedArray(), values.indexOf(settings.decoder)) {
                 settings.decoder = values[it]
@@ -2494,7 +2512,14 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.9", 14, MUTED, true))
+        option("Üçüncü taraf lisansları", "LibVLC") {
+            val notice = runCatching {
+                assets.open("libvlc-notice.txt").bufferedReader().use { it.readText() }
+            }.getOrDefault("VideoLAN LibVLC · LGPL 2.1")
+            AlertDialog.Builder(this).setTitle("LibVLC lisansı").setMessage(notice)
+                .setPositiveButton("Kapat", null).show()
+        }
+        add(inner, txt("NEO IPTV 5.0", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -4007,13 +4032,127 @@ class MainActivity : AppCompatActivity() {
         showZapInfo()
     }
 
-    private fun startPlayer(requestedMedia: Media, position: Long) {
+    // Pass a private in-process session, not provider credentials in Intent extras.
+    private fun launchVlc(media: Media, position: Long, forceSoftware: Boolean = false): Boolean {
+        val profile = source ?: return false
+        if (vlcLaunchToken != null || isFinishing || isDestroyed || !canView(media) ||
+            media.kind == Kind.SERIES || !media.id.startsWith("${profile.id}:") ||
+            media.url.toHttpUrlOrNull() == null) return false
+        val candidates = when (media.kind) {
+            Kind.LIVE -> if (playing?.id == media.id && zapChannels.isNotEmpty())
+                zapChannels.mapNotNull(::latestZapChannel) else initialZapList(media)
+            Kind.EPISODE -> {
+                val link = media.episode
+                val entries = episodeParent(media)?.let { episodeCache[it.id] }.orEmpty()
+                    .filter { link != null && it.episode?.seriesStreamId == link.seriesStreamId }
+                if (entries.none { it.id == media.id } ||
+                    entries.any { it.episode?.season == null || it.episode?.number == null } ||
+                    entries.groupBy { it.episode?.season to it.episode?.number }.values.any { it.size > 1 })
+                    listOf(media)
+                else entries.sortedWith(compareBy<Media> { it.episode?.season ?: Int.MAX_VALUE }
+                    .thenBy { it.episode?.number ?: Int.MAX_VALUE })
+            }
+            else -> listOf(media)
+        }
+        val allowed = candidates.filter { it.kind == media.kind &&
+            it.id.startsWith("${profile.id}:") && canView(it) && it.url.toHttpUrlOrNull() != null }
+        val queue = (if (allowed.any { it.id == media.id }) allowed else listOf(media) + allowed)
+            .distinctBy { it.id }
+        val session = VlcPlaybackSession.Request(profile.id, generation, media,
+            position.coerceAtLeast(0L), queue,
+            watchEntries.mapValues { it.value.position }, savedFavorites.keys.toSet(), forceSoftware)
+        rememberBrowse()
+        homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
+        catalogSearchJob?.cancel()
+        homeLoadJob?.cancel(); homeLoadJob = null
+        launchLastChannel = false
+        VlcPlaybackSession.begin(session)
+        vlcLaunchToken = session.token
+        // Native decoders are not allocated until ExoPlayer is released.
+        releasePlayer()
+        playing = null; controlsHidden = false
+        manualExoSession = false
+        if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        immersive(false)
+        try {
+            vlcPlaybackLauncher.launch(Intent(this, VlcPlaybackActivity::class.java)
+                .putExtra(VlcPlaybackSession.EXTRA_TOKEN, session.token))
+        } catch (_: Exception) {
+            VlcPlaybackSession.consume(session.token); vlcLaunchToken = null
+            toast("LibVLC ekranı açılamadı. ExoPlayer'a dönülüyor.")
+            startPlayer(media, position, forceExo = true)
+        }
+        return true
+    }
+
+    private fun handleVlcReturn() {
+        val token = vlcLaunchToken ?: return
+        vlcLaunchToken = null
+        val result = VlcPlaybackSession.consume(token)
+        val profile = source
+        if (result == null || profile == null || result.request.profileId != profile.id ||
+            result.request.generation != generation) { render(); return }
+        fun valid(media: Media) = media.id.startsWith("${profile.id}:") && canView(media)
+        var watchChanged = false
+        var watchedChanged = false
+        val editor = prefs.edit()
+        result.records.sortedBy { it.updated }.forEach { record ->
+            val media = record.media
+            if (!valid(media)) return@forEach
+            rememberMedia(media)
+            if (media.kind == Kind.MOVIE || media.kind == Kind.EPISODE) {
+                val entry = WatchEntry(media, record.position, record.duration, record.updated)
+                if (!record.completed && entry.resumable()) {
+                    val previous = watchEntries.values.filter { it.media.id != media.id }.take(79)
+                    watchEntries.clear(); watchEntries[media.id] = entry
+                    previous.forEach { watchEntries[it.media.id] = it }
+                    editor.putLong("position:${media.id}", entry.position)
+                } else {
+                    watchEntries.remove(media.id)
+                    editor.remove("position:${media.id}")
+                }
+                watchChanged = true
+                if (record.completed && media.kind == Kind.EPISODE) {
+                    if (watchedEpisodes.add(media.id)) watchedChanged = true
+                }
+            }
+        }
+        editor.apply()
+        if (watchChanged) saveWatchEntries()
+        if (watchedChanged) {
+            while (watchedEpisodes.size > 5000) watchedEpisodes.remove(watchedEpisodes.first())
+            runCatching {
+                vault.put("watched:${profile.id}", JSONArray().apply {
+                    watchedEpisodes.forEach { put(it) }
+                }.toString())
+            }.onFailure { toast("İzleme durumu kaydedilemedi.") }
+        }
+        flushRecent()
+        if (result.favorites.isNotEmpty()) {
+            val byId = (result.request.playlist + result.media).associateBy { it.id }
+            result.favorites.forEach { (id, added) ->
+                val media = byId[id]
+                if (media != null && valid(media)) {
+                    if (added) savedFavorites[id] = media else savedFavorites.remove(id)
+                }
+            }
+            saveItems("favorites", savedFavorites.values)
+        }
+        if (result.returnToExo && valid(result.media))
+            startPlayer(result.media, result.position, forceExo = true)
+        else render()
+    }
+
+    private fun startPlayer(requestedMedia: Media, position: Long, forceExo: Boolean = false) {
         val media = enrichedEpisode(requestedMedia)
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
+        if (vlcLaunchToken != null) return
+        if (!forceExo && settings.engine == NeoEngine.VLC && launchVlc(media, position)) return
         rememberBrowse()
         catalogSearchJob?.cancel()
         releasePlayer()
+        manualExoSession = forceExo
         controlsHidden = false
         pictureMode = settings.pictureMode
         zapChannels = if (media.kind == Kind.LIVE) initialZapList(media) else emptyList()
@@ -4103,6 +4242,51 @@ class MainActivity : AppCompatActivity() {
         else -> "Ses/görüntü çözülemedi ($code)"
     }
 
+    private fun tryVlcFallback(exo: ExoPlayer, media: Media, code: Int): Boolean {
+        if (settings.engine != NeoEngine.AUTO || manualExoSession || !foreground ||
+            inPictureMode() || inPipTransition || !exo.playWhenReady || !canView(media) ||
+            isFinishing || isDestroyed || decoderDialog?.isShowing == true ||
+            media.url.toHttpUrlOrNull() == null) return false
+        if (decoderRecoveryTask != null) return true
+        retryTask?.let(handler::removeCallbacks); retryTask = null
+        playerStatus?.text = "${decoderErrorMessage(code)} • LibVLC deneniyor"
+        handler.removeCallbacks(hideControlsTask)
+        val task = Runnable {
+            decoderRecoveryTask = null
+            if (player !== exo || playing?.id != media.id || !foreground ||
+                inPictureMode() || inPipTransition || !exo.playWhenReady ||
+                settings.engine != NeoEngine.AUTO || manualExoSession ||
+                !canView(media) || isFinishing || isDestroyed) return@Runnable
+            val error = exo.playerError ?: return@Runnable
+            if (!isDecoderFailure(error.errorCode)) return@Runnable
+            val position = if (media.kind == Kind.LIVE) 0L else exo.currentPosition.coerceAtLeast(0L)
+            if (!launchVlc(media, position, forceSoftware = true) &&
+                !tryDecoderRecovery(exo, media, code)) {
+                playerStatus?.text = "${decoderErrorMessage(code)} • Motor veya Yenile"
+                showControls(false)
+            }
+        }
+        decoderRecoveryTask = task
+        handler.postDelayed(task, 350L)
+        return true
+    }
+
+    private fun motorDialog() {
+        val old = player ?: return
+        val media = playing ?: return
+        cancelDecoderRecovery()
+        handler.removeCallbacks(hideControlsTask)
+        AlertDialog.Builder(this).setTitle("Oynatma motoru · ExoPlayer")
+            .setItems(arrayOf("LibVLC ile aç (yazılım)", "LibVLC ile aç (ayarları kullan)",
+                "ExoPlayer decoder ayarı")) { d, index ->
+                d.dismiss()
+                if (player !== old || playing?.id != media.id) return@setItems
+                if (index == 2) decoderModeDialog()
+                else if (!launchVlc(media, if (media.kind == Kind.LIVE) 0L else old.currentPosition,
+                        forceSoftware = index == 0)) toast("LibVLC bu yayın için açılamadı.")
+            }.setNegativeButton("İptal", null).show()
+    }
+
     private fun tryDecoderRecovery(exo: ExoPlayer, media: Media, code: Int): Boolean {
         if (settings.decoder != NeoDecoder.AUTO || (!foreground && !inPictureMode()) ||
             !exo.playWhenReady || !canView(media) || decoderDialog?.isShowing == true) return false
@@ -4126,7 +4310,7 @@ class MainActivity : AppCompatActivity() {
             if (!isDecoderFailure(error.errorCode)) return@Runnable
             val position = if (media.kind == Kind.LIVE) 0L else exo.currentPosition.coerceAtLeast(0L)
             if (!replacePlaybackEngine(exo, media, position, nextMode)) {
-                playerStatus?.text = "${decoderErrorMessage(code)} • Decoder veya Yenile"
+                playerStatus?.text = "${decoderErrorMessage(code)} • Motor veya Yenile"
                 showControls(false)
             }
         }
@@ -4160,7 +4344,8 @@ class MainActivity : AppCompatActivity() {
             if (decoderDialog === dialog) decoderDialog = null
             if (player === old && playing?.id == media.id) {
                 old.playerError?.let { error ->
-                    if (isDecoderFailure(error.errorCode)) tryDecoderRecovery(old, media, error.errorCode)
+                    if (isDecoderFailure(error.errorCode) &&
+                        !tryVlcFallback(old, media, error.errorCode)) tryDecoderRecovery(old, media, error.errorCode)
                 }
             }
             scheduleHide()
@@ -4229,8 +4414,9 @@ class MainActivity : AppCompatActivity() {
                     http == 404 || http == 410 -> playerStatus?.text = "Yayın bulunamadı ($http)."
                     http == 429 -> playerStatus?.text = "Sağlayıcı istek sınırı. Daha sonra yenile."
                     isDecoderFailure(error.errorCode) -> {
-                        if (!tryDecoderRecovery(exo, current, error.errorCode))
-                            playerStatus?.text = "${decoderErrorMessage(error.errorCode)} • Decoder veya Yenile"
+                        if (!tryVlcFallback(exo, current, error.errorCode) &&
+                            !tryDecoderRecovery(exo, current, error.errorCode))
+                            playerStatus?.text = "${decoderErrorMessage(error.errorCode)} • Motor veya Yenile"
                     }
                     error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ->
                         playerStatus?.text = "${decoderErrorMessage(error.errorCode)} • Yenile"
@@ -4762,7 +4948,7 @@ class MainActivity : AppCompatActivity() {
         weighted(actions, playerButton("Ses", "Ses seçimi") { trackDialog(C.TRACK_TYPE_AUDIO) })
         weighted(actions, playerButton("Altyazı", "Altyazı seçimi") { trackDialog(C.TRACK_TYPE_TEXT) })
         weighted(actions, playerButton("↻", "Yayını yenile") { reloadPlayback() })
-        weighted(actions, playerButton("Decoder", "Decoder modu seç") { decoderModeDialog() })
+        weighted(actions, playerButton("Motor", "Oynatma motoru seç") { motorDialog() })
         if (media.kind == Kind.LIVE) {
             weighted(actions, playerButton("EPG", "Yayın rehberi") {
                 playing?.let { showEpg(it) }
@@ -4792,7 +4978,7 @@ class MainActivity : AppCompatActivity() {
         val p = player
         val currentError = p?.playerError
         if (currentError != null && isDecoderFailure(currentError.errorCode)) {
-            playerStatus?.text = "${decoderErrorMessage(currentError.errorCode)} • Decoder veya Yenile"
+            playerStatus?.text = "${decoderErrorMessage(currentError.errorCode)} • Motor veya Yenile"
         } else if (p != null && p.playbackState == Player.STATE_ENDED && media.kind == Kind.EPISODE) {
             playerStatus?.text = "Bölüm tamamlandı"
         } else if (p != null && p.playbackState == Player.STATE_READY) {
@@ -5178,14 +5364,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun closePlayer() {
-        releasePlayer(); playing = null; controlsHidden = false
+        releasePlayer(); playing = null; controlsHidden = false; manualExoSession = false
         if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         immersive(false); render()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (::vault.isInitialized && !inPictureMode() && !inPipTransition) {
+        if (::vault.isInitialized && vlcLaunchToken == null && !inPictureMode() && !inPipTransition) {
             if (playing == null) render()
             else if (newConfig.orientation != playerLayoutOrientation) {
                 playing?.let {
