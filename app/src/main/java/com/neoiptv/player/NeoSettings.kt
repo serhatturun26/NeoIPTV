@@ -42,6 +42,12 @@ enum class NeoDecoder(val label: String, val shortLabel: String) {
     SOFTWARE("Yazılım öncelikli", "Yazılım öncelikli")
 }
 
+enum class NeoEngine(val label: String, val shortLabel: String) {
+    AUTO("Otomatik (ExoPlayer → LibVLC)", "Otomatik"),
+    EXO("ExoPlayer", "ExoPlayer"),
+    VLC("LibVLC", "LibVLC")
+}
+
 class NeoSettings(context: Context) {
     private val prefs = context.getSharedPreferences("neo_31_settings", Context.MODE_PRIVATE)
 
@@ -54,6 +60,15 @@ class NeoSettings(context: Context) {
         get() = NeoBuffer.values().firstOrNull { it.name == prefs.getString("buffer", "") }
             ?: NeoBuffer.BALANCED
         set(value) { prefs.edit().putString("buffer", value.name).apply() }
+
+    var engine: NeoEngine
+        get() = NeoEngine.values().firstOrNull { it.name == prefs.getString("playback_engine", "") }
+            ?: NeoEngine.AUTO
+        set(value) { prefs.edit().putString("playback_engine", value.name).apply() }
+
+    var vlcHardware: Boolean
+        get() = prefs.getBoolean("vlc_hardware", false)
+        set(value) { prefs.edit().putBoolean("vlc_hardware", value).apply() }
 
     var decoder: NeoDecoder
         get() = NeoDecoder.values().firstOrNull { it.name == prefs.getString("decoder_mode", "") }
