@@ -11,8 +11,8 @@ android {
         applicationId = "com.neoiptv.player"
         minSdk = 23
         targetSdk = 34
-        versionCode = 22
-        versionName = "4.9"
+        versionCode = 23
+        versionName = "5.0"
         manifestPlaceholders["neoLabel"] = "NEO IPTV"
     }
     buildTypes {
@@ -39,4 +39,5 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.videolan.android:libvlc-all:3.7.0")
 }
