@@ -35,6 +35,13 @@ enum class NeoBuffer(
     STABLE("Kararlı", 30000, 60000, 2500, 5000, 45000L)
 }
 
+enum class NeoDecoder(val label: String, val shortLabel: String) {
+    AUTO("Otomatik", "Otomatik"),
+    STANDARD("Standart (donanım öncelikli)", "Standart"),
+    COMPATIBLE("Uyumlu (senkron decoder)", "Uyum"),
+    SOFTWARE("Yazılım öncelikli", "Yazılım öncelikli")
+}
+
 class NeoSettings(context: Context) {
     private val prefs = context.getSharedPreferences("neo_31_settings", Context.MODE_PRIVATE)
 
@@ -47,6 +54,11 @@ class NeoSettings(context: Context) {
         get() = NeoBuffer.values().firstOrNull { it.name == prefs.getString("buffer", "") }
             ?: NeoBuffer.BALANCED
         set(value) { prefs.edit().putString("buffer", value.name).apply() }
+
+    var decoder: NeoDecoder
+        get() = NeoDecoder.values().firstOrNull { it.name == prefs.getString("decoder_mode", "") }
+            ?: NeoDecoder.AUTO
+        set(value) { prefs.edit().putString("decoder_mode", value.name).apply() }
 
     var autoReconnect: Boolean
         get() = prefs.getBoolean("auto_reconnect", true)
