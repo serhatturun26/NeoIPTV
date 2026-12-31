@@ -43,6 +43,8 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -304,6 +306,10 @@ class MainActivity : AppCompatActivity() {
     }
     private var retryCount = 0
     private var retryTask: Runnable? = null
+    // Actual engine for this one player; AUTO is a preference, never an engine.
+    private var decoderEngine = NeoDecoder.STANDARD
+    private var decoderRecoveryTask: Runnable? = null
+    private var decoderDialog: AlertDialog? = null
     private var wasPlayingBeforeStop = false
     private var resumeAfterMulti = false
     private var inPipTransition = false
@@ -2160,7 +2166,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 ArtworkStore.read(applicationContext, address)?.let { decoded = decode(it) }
                 if (decoded == null) {
-                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.8").build())
+                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/4.9").build())
                         .execute().use { response ->
                             val body = response.body ?: return@use
                             if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -2435,6 +2441,13 @@ class MainActivity : AppCompatActivity() {
         }
         gap(inner, 8)
         line(inner, "Oynatma", 18); gap(inner, 8)
+        option("Decoder modu", settings.decoder.shortLabel,
+            "Tekli oynatıcı: otomatik, standart, uyumlu veya yazılım öncelikli.") {
+            val values = NeoDecoder.values()
+            choices("Decoder modu", values.map { it.label }.toTypedArray(), values.indexOf(settings.decoder)) {
+                settings.decoder = values[it]
+            }
+        }
         option("Otomatik yeniden bağlan", if (settings.autoReconnect) "Açık" else "Kapalı",
             "Bağlantı hatası veya uzun yüklenmede en fazla üç deneme.") {
             settings.autoReconnect = !settings.autoReconnect
@@ -2481,7 +2494,7 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        add(inner, txt("NEO IPTV 4.8", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 4.9", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -3658,6 +3671,7 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Başlat") { _, _ ->
                 val p = player ?: return@setPositiveButton
                 resumeAfterMulti = p.playWhenReady
+                cancelDecoderRecovery()
                 retryTask?.let(handler::removeCallbacks)
                 retryTask = null
                 p.stop()
@@ -3947,6 +3961,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun prepareMedia(exo: ExoPlayer, media: Media, position: Long) {
+        // Auto fallback is local to the current item: new channels/episodes
+        // start in the selected default mode rather than inheriting a slow decoder.
+        val preferred = preferredDecoder()
+        if (playing?.id != media.id && decoderEngine != preferred &&
+            replacePlaybackEngine(exo, media, position, preferred)) return
+        prepareMediaItem(exo, media, position)
+    }
+
+    private fun prepareMediaItem(exo: ExoPlayer, media: Media, position: Long, autoPlay: Boolean = true) {
+        cancelDecoderRecovery()
         cancelAutoNext()
         autoNextOfferedEpisode = null
         retryTask?.let(handler::removeCallbacks)
@@ -3965,7 +3989,8 @@ class MainActivity : AppCompatActivity() {
         }.build()
         exo.setMediaItem(item)
         if (position > 0 && media.kind != Kind.LIVE) exo.seekTo(position)
-        exo.prepare(); exo.play()
+        exo.playWhenReady = autoPlay
+        exo.prepare()
         refreshNextEpisode()
         episodeParent(media)?.let { parent ->
             if (!episodeCache.containsKey(parent.id)) fetchEpisodes(parent, display = false)
@@ -3993,14 +4018,157 @@ class MainActivity : AppCompatActivity() {
         pictureMode = settings.pictureMode
         zapChannels = if (media.kind == Kind.LIVE) initialZapList(media) else emptyList()
         playing = media
+        decoderEngine = preferredDecoder()
+        val exo = try { createPlaybackEngine(decoderEngine) }
+        catch (_: Exception) {
+            closePlayer()
+            toast("Oynatıcı başlatılamadı. Decoder ayarını kontrol et.")
+            return
+        }
+        player = exo
+        if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        showPlayerUi(media)
+        listenToPlayback(exo)
+        prepareMedia(exo, media, position)
+    }
+
+    private fun preferredDecoder(): NeoDecoder =
+        if (settings.decoder == NeoDecoder.AUTO) NeoDecoder.STANDARD else settings.decoder
+
+    private fun createPlaybackEngine(mode: NeoDecoder): ExoPlayer {
         val buffer = settings.buffer
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(buffer.minMs, buffer.maxMs, buffer.startMs, buffer.rebufferMs)
             .build()
-        val exo = ExoPlayer.Builder(this).setLoadControl(loadControl).build()
-        player = exo
-        if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        showPlayerUi(media)
+        val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
+        // Legacy synchronous MediaCodec mode helps some TV-box vendor drivers.
+        if (mode == NeoDecoder.COMPATIBLE || mode == NeoDecoder.SOFTWARE) {
+            renderers.forceDisableMediaCodecAsynchronousQueueing()
+        }
+        if (mode == NeoDecoder.SOFTWARE) {
+            // Prefer installed Android software codecs when present, but retain
+            // the platform's other candidates and secure/tunneling requirements.
+            renderers.setMediaCodecSelector(MediaCodecSelector { mime, secure, tunneling ->
+                MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
+                    .sortedByDescending { it.softwareOnly }
+            })
+        }
+        return ExoPlayer.Builder(this, renderers).setLoadControl(loadControl).build()
+    }
+
+    private fun cancelDecoderRecovery() {
+        decoderRecoveryTask?.let(handler::removeCallbacks)
+        decoderRecoveryTask = null
+    }
+
+    // Rebuild renderers for the current stream without rebuilding its screen,
+    // losing its position, changing channel scope, or reserving a second decoder.
+    private fun replacePlaybackEngine(old: ExoPlayer, media: Media, position: Long,
+                                      mode: NeoDecoder, autoPlay: Boolean = true): Boolean {
+        if (player !== old || !canView(media) || isFinishing || isDestroyed) return false
+        val next = try { createPlaybackEngine(mode) }
+        catch (_: Exception) { toast("Decoder modu başlatılamadı."); return false }
+        cancelDecoderRecovery()
+        retryTask?.let(handler::removeCallbacks); retryTask = null
+        cancelAutoNext(restoreFocus = false)
+        val selection = old.trackSelectionParameters
+        if (playing?.id == media.id && positionPlayable) savePosition()
+        // New player is idle until the old player and decoder have been released.
+        player = null
+        playerVideo?.player = null
+        old.release()
+        decoderEngine = mode
+        player = next
+        next.trackSelectionParameters = selection
+        playerVideo?.player = next
+        listenToPlayback(next)
+        prepareMediaItem(next, media, position, autoPlay)
+        showControls(false)
+        return true
+    }
+
+    private fun isDecoderFailure(code: Int): Boolean = when (code) {
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FAILED,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> true
+        else -> false
+    }
+
+    private fun decoderErrorMessage(code: Int): String = when (code) {
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> "Decoder başlatılamadı ($code)"
+        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED -> "Decoder listesi alınamadı ($code)"
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> "Cihazın codec kapasitesi yetersiz ($code)"
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> "Desteklenmeyen ses/görüntü biçimi ($code)"
+        else -> "Ses/görüntü çözülemedi ($code)"
+    }
+
+    private fun tryDecoderRecovery(exo: ExoPlayer, media: Media, code: Int): Boolean {
+        if (settings.decoder != NeoDecoder.AUTO || (!foreground && !inPictureMode()) ||
+            !exo.playWhenReady || !canView(media) || decoderDialog?.isShowing == true) return false
+        // At most two runtime attempts per media item (normal -> sync -> software).
+        val nextMode = when (decoderEngine) {
+            NeoDecoder.STANDARD -> NeoDecoder.COMPATIBLE
+            NeoDecoder.COMPATIBLE -> NeoDecoder.SOFTWARE
+            else -> return false
+        }
+        if (decoderRecoveryTask != null) return true
+        retryTask?.let(handler::removeCallbacks); retryTask = null
+        playerStatus?.text = "${decoderErrorMessage(code)} • ${nextMode.shortLabel} deneniyor"
+        handler.removeCallbacks(hideControlsTask)
+        val task = Runnable {
+            decoderRecoveryTask = null
+            if (player !== exo || playing?.id != media.id ||
+                exo.currentMediaItem?.mediaId != media.id || !exo.playWhenReady ||
+                (!foreground && !inPictureMode()) || isFinishing || isDestroyed ||
+                settings.decoder != NeoDecoder.AUTO || !canView(media)) return@Runnable
+            val error = exo.playerError ?: return@Runnable
+            if (!isDecoderFailure(error.errorCode)) return@Runnable
+            val position = if (media.kind == Kind.LIVE) 0L else exo.currentPosition.coerceAtLeast(0L)
+            if (!replacePlaybackEngine(exo, media, position, nextMode)) {
+                playerStatus?.text = "${decoderErrorMessage(code)} • Decoder veya Yenile"
+                showControls(false)
+            }
+        }
+        decoderRecoveryTask = task
+        handler.postDelayed(task, 350L)
+        return true
+    }
+
+    private fun decoderModeDialog() {
+        val old = player ?: return
+        val media = playing ?: return
+        if (decoderDialog?.isShowing == true) return
+        cancelDecoderRecovery()
+        val options = NeoDecoder.values()
+        handler.removeCallbacks(hideControlsTask)
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Decoder modu · ${decoderEngine.shortLabel}")
+            .setSingleChoiceItems(options.map { it.label }.toTypedArray(), options.indexOf(settings.decoder)) { d, index ->
+                d.dismiss()
+                if (player !== old || playing?.id != media.id) return@setSingleChoiceItems
+                val selected = options[index]
+                val position = if (media.kind == Kind.LIVE) 0L else old.currentPosition.coerceAtLeast(0L)
+                val previous = settings.decoder
+                settings.decoder = selected
+                if (!replacePlaybackEngine(old, media, position, preferredDecoder(),
+                        old.playWhenReady || old.playerError != null)) settings.decoder = previous
+            }
+            .setNegativeButton("İptal", null).create()
+        decoderDialog = dialog
+        dialog.setOnDismissListener {
+            if (decoderDialog === dialog) decoderDialog = null
+            if (player === old && playing?.id == media.id) {
+                old.playerError?.let { error ->
+                    if (isDecoderFailure(error.errorCode)) tryDecoderRecovery(old, media, error.errorCode)
+                }
+            }
+            scheduleHide()
+        }
+        dialog.show()
+    }
+
+    private fun listenToPlayback(exo: ExoPlayer) {
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 val current = playing ?: return
@@ -4012,8 +4180,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (state == Player.STATE_IDLE && exo.playerError != null) return
                 playerStatus?.text = when (state) {
-                    Player.STATE_BUFFERING -> if (retryCount > 0)
-                        "Yeniden bağlanıyor • $retryCount/3" else "Bağlanıyor…"
+                    Player.STATE_BUFFERING -> when {
+                        retryCount > 0 -> "Yeniden bağlanıyor • $retryCount/3"
+                        decoderEngine != NeoDecoder.STANDARD -> "${decoderEngine.shortLabel} • Bağlanıyor…"
+                        else -> "Bağlanıyor…"
+                    }
                     Player.STATE_READY -> if (current.kind == Kind.LIVE) "CANLI" else "Oynatılıyor"
                     Player.STATE_ENDED -> "Yayın sona erdi"
                     else -> "Hazır"
@@ -4037,7 +4208,11 @@ class MainActivity : AppCompatActivity() {
                 } else scheduleHide()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (!playWhenReady) cancelAutoNext()
+                if (player !== exo) return
+                if (!playWhenReady) {
+                    cancelDecoderRecovery()
+                    cancelAutoNext()
+                }
                 refreshPlayerInfo()
                 scheduleHide()
             }
@@ -4053,6 +4228,12 @@ class MainActivity : AppCompatActivity() {
                     http == 401 || http == 403 -> playerStatus?.text = "Yayın erişimi reddedildi ($http)."
                     http == 404 || http == 410 -> playerStatus?.text = "Yayın bulunamadı ($http)."
                     http == 429 -> playerStatus?.text = "Sağlayıcı istek sınırı. Daha sonra yenile."
+                    isDecoderFailure(error.errorCode) -> {
+                        if (!tryDecoderRecovery(exo, current, error.errorCode))
+                            playerStatus?.text = "${decoderErrorMessage(error.errorCode)} • Decoder veya Yenile"
+                    }
+                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ->
+                        playerStatus?.text = "${decoderErrorMessage(error.errorCode)} • Yenile"
                     error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && current.kind == Kind.LIVE ->
                         scheduleRetry(exo, current, "Canlı yayın konumu yenileniyor")
                     http != null && http in 500..599 -> scheduleRetry(exo, current, "Sağlayıcı yanıt vermiyor")
@@ -4064,7 +4245,6 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
-        prepareMedia(exo, media, position)
     }
 
     private fun playerGradient(top: Boolean): GradientDrawable =
@@ -4099,7 +4279,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun scheduleHide() {
         if (autoNextPending != null) { handler.removeCallbacks(hideControlsTask); return }
-        if (controlsHidden || numberEntry.isNotEmpty() || inPictureMode() || inPipTransition || epgDialog?.isShowing == true) return
+        if (controlsHidden || numberEntry.isNotEmpty() || inPictureMode() || inPipTransition ||
+            epgDialog?.isShowing == true || decoderDialog?.isShowing == true) return
         handler.removeCallbacks(hideControlsTask)
         if (settings.controlSeconds == 0) return
         val p = player ?: return
@@ -4174,7 +4355,9 @@ class MainActivity : AppCompatActivity() {
         playerCategory?.let { if (it.text.toString() != categoryLabel) it.text = categoryLabel }
         val sameMedia = p.currentMediaItem?.mediaId == media.id
         val height = if (sameMedia && p.playbackState == Player.STATE_READY && p.playerError == null) p.videoSize.height else 0
-        val quality = if (height >= 2160) "4K" else if (height > 0) "${height}p" else "—"
+        val resolution = if (height >= 2160) "4K" else if (height > 0) "${height}p" else "—"
+        val quality = if (decoderEngine == NeoDecoder.STANDARD) resolution
+            else "$resolution · ${decoderEngine.shortLabel}"
         playerQuality?.let { if (it.text.toString() != quality) it.text = quality }
         if (media.kind == Kind.LIVE && overlayTop?.visibility == View.VISIBLE) applyGuideText()
         if (sameMedia && p.playbackState == Player.STATE_READY && p.playerError == null && retryTask == null) {
@@ -4218,6 +4401,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun reloadPlayback() {
+        cancelDecoderRecovery()
         cancelAutoNext()
         retryCount = 0
         bufferingSince = 0L; stableSince = 0L
@@ -4225,6 +4409,11 @@ class MainActivity : AppCompatActivity() {
         retryTask = null
         player?.let { p ->
             val oldPosition = p.currentPosition.coerceAtLeast(0L)
+            val media = playing
+            // Explicit refresh can start a fresh bounded codec attempt sequence.
+            if (media != null && p.playerError?.let { isDecoderFailure(it.errorCode) } == true &&
+                replacePlaybackEngine(p, media, if (media.kind == Kind.LIVE) 0L else oldPosition,
+                    preferredDecoder())) return
             p.stop()
             if (playing?.kind == Kind.LIVE) p.seekToDefaultPosition()
             else p.seekTo(oldPosition)
@@ -4573,6 +4762,7 @@ class MainActivity : AppCompatActivity() {
         weighted(actions, playerButton("Ses", "Ses seçimi") { trackDialog(C.TRACK_TYPE_AUDIO) })
         weighted(actions, playerButton("Altyazı", "Altyazı seçimi") { trackDialog(C.TRACK_TYPE_TEXT) })
         weighted(actions, playerButton("↻", "Yayını yenile") { reloadPlayback() })
+        weighted(actions, playerButton("Decoder", "Decoder modu seç") { decoderModeDialog() })
         if (media.kind == Kind.LIVE) {
             weighted(actions, playerButton("EPG", "Yayın rehberi") {
                 playing?.let { showEpg(it) }
@@ -4600,7 +4790,10 @@ class MainActivity : AppCompatActivity() {
         updatePlaybackLabels(media)
         refreshNextEpisode()
         val p = player
-        if (p != null && p.playbackState == Player.STATE_ENDED && media.kind == Kind.EPISODE) {
+        val currentError = p?.playerError
+        if (currentError != null && isDecoderFailure(currentError.errorCode)) {
+            playerStatus?.text = "${decoderErrorMessage(currentError.errorCode)} • Decoder veya Yenile"
+        } else if (p != null && p.playbackState == Player.STATE_ENDED && media.kind == Kind.EPISODE) {
             playerStatus?.text = "Bölüm tamamlandı"
         } else if (p != null && p.playbackState == Player.STATE_READY) {
             playerStatus?.text = if (media.kind == Kind.LIVE) "CANLI" else "Oynatılıyor"
@@ -4953,6 +5146,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        decoderDialog?.setOnDismissListener(null)
+        decoderDialog?.dismiss()
+        decoderDialog = null
+        cancelDecoderRecovery()
         cancelAutoNext(restoreFocus = false)
         autoNextOfferedEpisode = null
         autoNextPanel = null; autoNextText = null; autoNextCancelButton = null
@@ -4972,7 +5169,8 @@ class MainActivity : AppCompatActivity() {
         playerSeek = null; playerTime = null; seekDragging = false
         consumedRevealKey = -1
         playerVideo?.player = null
-        player?.release(); player = null; playerStatus = null
+        val oldPlayer = player
+        player = null; oldPlayer?.release(); playerStatus = null
         positionPlayable = false
         playerVideo = null; playerTitle = null; playerFavorite = null
         zapScope = LiveScope.ALL
@@ -5049,6 +5247,7 @@ class MainActivity : AppCompatActivity() {
         if (inPictureMode()) handler.post(progressTask)
         if (!inPictureMode()) {
             wasPlayingBeforeStop = resumeAfterMulti || player?.playWhenReady == true
+            cancelDecoderRecovery()
             resumeAfterMulti = false
             retryTask?.let(handler::removeCallbacks)
             retryTask = null
