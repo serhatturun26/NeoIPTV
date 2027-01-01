@@ -1,11 +1,9 @@
 package com.neoiptv.player
 
 import android.app.UiModeManager
-import android.app.PictureInPictureParams
 import android.app.Dialog
 import android.content.Intent
 import android.os.Build
-import android.util.Rational
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
@@ -24,7 +22,6 @@ import android.text.InputType
 import android.text.TextWatcher
 import android.util.LruCache
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -35,18 +32,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.TrackSelectionOverride
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
-import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -79,7 +64,6 @@ private enum class LiveScope(val label: String, val shortLabel: String) {
     RECENT("Son kanallar", "Son")
 }
 
-@UnstableApi
 class MainActivity : AppCompatActivity() {
     private val api = Catalog()
     private var pairDialog: AlertDialog? = null
@@ -107,20 +91,7 @@ class MainActivity : AppCompatActivity() {
     private val unlockedProfiles = mutableSetOf<String>()
     private var liveIndex = emptyMap<String, Media>()
     private var launchLastChannel = false
-    private var bufferingSince = 0L
-    private var stableSince = 0L
     private var foreground = false
-    private var activityResumed = false
-    private var playerLogo: ImageView? = null
-    private var playerGuide: TextView? = null
-    private var playerGuideJob: Job? = null
-    private var guideMediaId: String? = null
-    private var guidePrograms: List<EpgProgram> = emptyList()
-    private var playerGuideProgress: ProgressBar? = null
-    private var playerClock: TextView? = null
-    private var playerGuideTime: TextView? = null
-    private val playerClockFormat = java.text.SimpleDateFormat("HH:mm", java.util.Locale("tr", "TR"))
-    private var guideCheckedAt = 0L
     private val guideCache = linkedMapOf<String, Pair<Long, List<EpgProgram>>>()
     private lateinit var vault: Vault
     private val catalogStore by lazy { CatalogStore(applicationContext) }
@@ -163,8 +134,6 @@ class MainActivity : AppCompatActivity() {
     private var gridBrowseKey: String? = null
     private var gridBrowseFilters: BrowseFilters? = null
     private var seriesOrigin: Page? = null
-    private var positionPlayable = false
-    private var lastPositionSave = 0L
     private var source: Source? = null
     private var page = Page.HOME
     private var homeHeroIndex = 0
@@ -219,106 +188,11 @@ class MainActivity : AppCompatActivity() {
     private var query = ""
     private var category = "Tümü"
     private var vlcLaunchToken: String? = null
-    private var manualExoSession = false
     private val vlcPlaybackLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { handleVlcReturn() }
-    private var player: ExoPlayer? = null
-    private var playing: Media? = null
-    private var playerStatus: TextView? = null
-    private var playerTitle: TextView? = null
-    private var playerFavorite: TextView? = null
-    private var playerVideo: PlayerView? = null
-    private var zapScope = LiveScope.ALL
-    private var zapNumbers: Map<String, Int> = emptyMap()
-    private var zapChannels: List<Media> = emptyList()
-        set(value) {
-            field = value
-            zapNumbers = value.withIndex().associate { it.value.id to (it.index + 1) }
-        }
-    private var numberEntry = ""
-    private var numberOverlay: TextView? = null
-    private val commitNumberTask = Runnable { commitChannelNumber() }
     private var recentDirty = false
     private val saveRecentTask = Runnable { flushRecent() }
-    private var playerFrame: FrameLayout? = null
-    private var tapSurface: View? = null
-    private var channelPanel: View? = null
-    private var channelSearchJob: Job? = null
-    private var overlayTop: View? = null
-    private var overlayBottom: View? = null
-    private var primaryControl: View? = null
-    private var playerCategory: TextView? = null
-    private var playerQuality: TextView? = null
-    private var playerPlayPause: TextView? = null
-    private var playerNextEpisode: TextView? = null
-    private var autoNextPanel: LinearLayout? = null
-    private var autoNextText: TextView? = null
-    private var autoNextCancelButton: TextView? = null
-    private data class AutoNextPending(val episodeId: String, val targetId: String, val deadline: Long)
-    private var autoNextPending: AutoNextPending? = null
-    private var autoNextOfferedEpisode: String? = null
-    private val autoNextTick = object : Runnable {
-        override fun run() {
-            val pending = autoNextPending ?: return
-            val current = playing
-            val exo = player
-            if (current == null || exo == null || current.id != pending.episodeId ||
-                !canAutoAdvance(exo, current)) {
-                cancelAutoNext()
-                return
-            }
-            val next = nextEpisode(current)
-            if (next == null || next.id != pending.targetId) {
-                cancelAutoNext()
-                return
-            }
-            val remaining = pending.deadline - SystemClock.elapsedRealtime()
-            if (remaining <= 0L) {
-                cancelAutoNext()
-                advanceEpisode(pending.targetId)
-                return
-            }
-            val seconds = (remaining + 999L) / 1000L
-            val label = next.episode?.label().orEmpty()
-            autoNextText?.text = "Sıradaki bölüm • $seconds sn\n" +
-                listOf(label, next.title).filter { it.isNotBlank() }.joinToString(" • ")
-            // Align updates to seconds; deadline is monotonic and is never extended by a UI refresh.
-            handler.postDelayed(this, (remaining - (seconds - 1L) * 1000L).coerceAtLeast(20L))
-        }
-    }
-    private var playerSeek: SeekBar? = null
-    private var playerTime: TextView? = null
-    private var seekDragging = false
-    private var controlsHidden = false
-    private var pictureMode = 0
-    private var consumedRevealKey = -1
-    private var playerLayoutOrientation = Configuration.ORIENTATION_UNDEFINED
-    private val hideControlsTask = Runnable { hideControls() }
-    private val progressTask = object : Runnable {
-        override fun run() {
-            if (player == null || playing == null) return
-            refreshPlayerInfo()
-            monitorPlayback()
-            if (player?.isPlaying == true &&
-                SystemClock.elapsedRealtime() - lastPositionSave >= 30_000L) {
-                savePosition()
-            }
-            val media = playing
-            if (media?.kind == Kind.LIVE && SystemClock.elapsedRealtime() - guideCheckedAt > 120000L)
-                updateGuide(media)
-            handler.postDelayed(this, 1000L)
-        }
-    }
-    private var retryCount = 0
-    private var retryTask: Runnable? = null
-    // Actual engine for this one player; AUTO is a preference, never an engine.
-    private var decoderEngine = NeoDecoder.STANDARD
-    private var decoderRecoveryTask: Runnable? = null
-    private var decoderDialog: AlertDialog? = null
-    private var wasPlayingBeforeStop = false
-    private var resumeAfterMulti = false
-    private var inPipTransition = false
     private var epgDialog: Dialog? = null
     private var epgJob: Job? = null
     private var isTv = false
@@ -347,7 +221,11 @@ class MainActivity : AppCompatActivity() {
         catalogStore.setProfiles(profiles)
         source = profiles.firstOrNull { it.id == prefs.getString("active", "") } ?: profiles.firstOrNull()
         readSaved()
-        launchLastChannel = settings.resumeLive && source != null
+        generation = savedInstanceState?.getLong("neo_catalog_generation", 0L) ?: 0L
+        vlcLaunchToken = savedInstanceState?.getString("neo_active_vlc_token")?.takeIf {
+            VlcPlaybackSession.hasSession(it)
+        }
+        launchLastChannel = settings.resumeLive && source != null && vlcLaunchToken == null
         immersive(false)
         if (source != null) fetch(Kind.LIVE) else render()
     }
@@ -535,7 +413,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun render() {
-        if (playing != null || vlcLaunchToken != null || isFinishing || isDestroyed) return
+        if (vlcLaunchToken != null || isFinishing || isDestroyed) return
         rememberBrowse()
         val sameHome = page == Page.HOME && renderedPage == Page.HOME && renderedGeneration == generation
         val oldY = if (sameHome) homeScroll?.scrollY ?: 0 else 0
@@ -1186,7 +1064,7 @@ class MainActivity : AppCompatActivity() {
             add(wrapper, indicators)
             val rotate = object : Runnable {
                 override fun run() {
-                    if (page != Page.HOME || playing != null || !wrapper.isAttachedToWindow) return
+                    if (page != Page.HOME || vlcLaunchToken != null || !wrapper.isAttachedToWindow) return
                     val visible = android.graphics.Rect()
                     if (foreground && hasWindowFocus() && !wrapper.hasFocus() &&
                         wrapper.getLocalVisibleRect(visible) && visible.height() >= panel.height / 2) {
@@ -1318,7 +1196,7 @@ class MainActivity : AppCompatActivity() {
     private fun scheduleDashboardLoads() {
         val selected = source ?: return
         if (!selected.xtream || !foreground || launchLastChannel || page != Page.HOME ||
-            playing != null || vlcLaunchToken != null || homeLoadJob?.isActive == true) return
+            vlcLaunchToken != null || homeLoadJob?.isActive == true) return
         val wanted = listOf(Kind.MOVIE, Kind.SERIES).filter { kind ->
             if (cache.containsKey(kind)) false else {
                 val last = catalogAttempts[kind]
@@ -1331,7 +1209,7 @@ class MainActivity : AppCompatActivity() {
             delay(350)
             catalogJobs[Kind.LIVE]?.join()
             for (kind in wanted) {
-                if (generation != token || source != selected || page != Page.HOME || !foreground || playing != null) break
+                if (generation != token || source != selected || page != Page.HOME || !foreground || vlcLaunchToken != null) break
                 fetch(kind, display = false)
                 catalogJobs[kind]?.join()
             }
@@ -1552,7 +1430,7 @@ class MainActivity : AppCompatActivity() {
                 if (session != generation || source != profile) return@launch
                 if (shelf != null && !homePreviews.containsKey(kind)) {
                     homePreviews[kind] = shelf
-                    if (page == Page.HOME && playing == null) render()
+                    if (page == Page.HOME && vlcLaunchToken == null) render()
                 }
             }
         }
@@ -1636,7 +1514,7 @@ class MainActivity : AppCompatActivity() {
                 if (session != generation || selected != source || cache[kind] !== items ||
                     catalogSavedAt[catalogKey(kind)] != savedAt) return@launch
                 homePreviews[kind] = shelf
-                if (page == Page.HOME && playing == null) render()
+                if (page == Page.HOME && vlcLaunchToken == null) render()
             } catch (e: CancellationException) { throw e }
               catch (_: Exception) { /* Keep the last good dashboard available. */ }
         }
@@ -1943,7 +1821,7 @@ class MainActivity : AppCompatActivity() {
             val rating = filters.score
             val year = filters.year
             fun show(result: List<Media>) {
-                if (adapter !== items || playing != null || session != generation || filters != currentBrowseFilters()) return
+                if (adapter !== items || vlcLaunchToken != null || session != generation || filters != currentBrowseFilters()) return
                 val previous = gridBrowseKey?.let { browseMemory[it] }?.takeIf { it.filters == filters }
                 items.replace(result)
                 grid.isEnabled = true
@@ -2172,7 +2050,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 ArtworkStore.read(applicationContext, address)?.let { decoded = decode(it) }
                 if (decoded == null) {
-                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/5.1").build())
+                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/5.2").build())
                         .execute().use { response ->
                             val body = response.body ?: return@use
                             if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -2204,7 +2082,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun refreshDueCatalogs() {
-        if (source == null || playing != null || vlcLaunchToken != null || !foreground) return
+        if (source == null || vlcLaunchToken != null || !foreground) return
         // Refresh only catalogs which have been opened in this session.
         // M3U uses one shared catalog, while Xtream uses one per media kind.
         cache.keys.map { catalogKey(it) }.distinct().forEach { key ->
@@ -2241,7 +2119,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun resumeLastLiveIfNeeded(key: Kind) {
         if (key != Kind.LIVE || !launchLastChannel || !foreground ||
-            page != Page.HOME || playing != null || !cache.containsKey(Kind.LIVE)) return
+            page != Page.HOME || vlcLaunchToken != null || !cache.containsKey(Kind.LIVE)) return
         launchLastChannel = false
         lastLive()?.let { startPlayer(it, 0L) }
     }
@@ -2342,7 +2220,6 @@ class MainActivity : AppCompatActivity() {
             // Touch the entry so recently opened series are retained.
             episodeCache.remove(id)?.let { episodeCache[id] = it }
             if (display) render()
-            refreshNextEpisode()
             return
         }
         val token = generation
@@ -2370,8 +2247,7 @@ class MainActivity : AppCompatActivity() {
             } finally {
                 if (token == generation && source == selected) {
                     episodeJobs.remove(id)
-                    if (series?.id == id && playing == null) render()
-                    refreshNextEpisode()
+                    if (series?.id == id && vlcLaunchToken == null) render()
                 }
             }
         }
@@ -2435,9 +2311,10 @@ class MainActivity : AppCompatActivity() {
             choices("Renk teması", values.map { it.label }.toTypedArray(),
                 values.indexOf(settings.theme)) { settings.theme = values[it] }
         }
-        val modes = arrayOf("Orijinal", "Yakınlaştır", "Ekrana yay")
-        option("Görüntü oranı", modes[settings.pictureMode]) {
-            choices("Varsayılan görüntü oranı", modes, settings.pictureMode) { settings.pictureMode = it }
+        val modes = arrayOf("Orijinal", "16:9")
+        val mode = if (settings.pictureMode == 0) 0 else 1
+        option("Görüntü oranı", modes[mode]) {
+            choices("Varsayılan görüntü oranı", modes, mode) { settings.pictureMode = if (it == 0) 0 else 2 }
         }
         val seconds = listOf(3, 5, 8, 0)
         val delayLabels = arrayOf("3 saniye", "5 saniye", "8 saniye", "Gizleme")
@@ -2447,13 +2324,7 @@ class MainActivity : AppCompatActivity() {
         }
         gap(inner, 8)
         line(inner, "Oynatma", 18); gap(inner, 8)
-        option("Oynatma motoru", settings.engine.shortLabel,
-            "Otomatik: codec hatasında LibVLC yazılım motoruna geçer.") {
-            val values = NeoEngine.values()
-            choices("Oynatma motoru", values.map { it.label }.toTypedArray(), values.indexOf(settings.engine)) {
-                settings.engine = values[it]
-            }
-        }
+        add(inner, txt("Oynatma motoru: LibVLC", 14, LAVENDER, true), bottom = 9)
         option("LibVLC görüntü çıkışı", settings.vlcOutput.label,
             "Siyah ekran varsa TextureView ve SurfaceView arasında geçiş yap.") {
             val values = NeoVlcOutput.values()
@@ -2461,16 +2332,9 @@ class MainActivity : AppCompatActivity() {
                 values.indexOf(settings.vlcOutput)) { settings.vlcOutput = values[it] }
         }
         option("LibVLC donanım hızlandırma", if (settings.vlcHardware) "Açık" else "Kapalı",
-            "Eski TV Box için kapalı önerilir. Otomatik codec geçişi yazılımla başlar.") {
+            "Siyah ekran veya takılma olursa açık/kapalı deneyebilirsin.") {
             settings.vlcHardware = !settings.vlcHardware
             render()
-        }
-        option("ExoPlayer decoder modu", settings.decoder.shortLabel,
-            "ExoPlayer: otomatik, standart, uyumlu veya yazılım öncelikli.") {
-            val values = NeoDecoder.values()
-            choices("Decoder modu", values.map { it.label }.toTypedArray(), values.indexOf(settings.decoder)) {
-                settings.decoder = values[it]
-            }
         }
         option("Otomatik yeniden bağlan", if (settings.autoReconnect) "Açık" else "Kapalı",
             "Bağlantı hatası veya uzun yüklenmede en fazla üç deneme.") {
@@ -2525,7 +2389,7 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this).setTitle("LibVLC lisansı").setMessage(notice)
                 .setPositiveButton("Kapat", null).show()
         }
-        add(inner, txt("NEO IPTV 5.1", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 5.2", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
@@ -2805,133 +2669,6 @@ class MainActivity : AppCompatActivity() {
                     display(MovieInfo.basic(media).copy(providerError = true), false)
             }
         }
-    }
-
-    private fun applyGuideText() {
-        val now = System.currentTimeMillis()
-        val live = playing?.kind == Kind.LIVE
-        playerClock?.let {
-            val time = playerClockFormat.format(java.util.Date(now))
-            if (it.text.toString() != time) it.text = time
-        }
-        val programs = if (live && guideMediaId == playing?.id) guidePrograms else emptyList()
-        val current = programs.firstOrNull { it.isNow(now) }
-        val next = programs.filter { (it.startMs ?: 0L) > now }.minByOrNull { it.startMs ?: Long.MAX_VALUE }
-        val text = when {
-            current != null -> "Şimdi: ${current.title}" + (next?.let { "\nSonra: ${it.title}" } ?: "")
-            next != null -> "Sıradaki: ${next.title}"
-            live -> "Yayın rehberi bilgisi yok"
-            else -> ""
-        }
-        playerGuide?.let {
-            if (it.text.toString() != text) it.text = text
-            it.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
-        }
-        val progress = current?.progress(now)
-        playerGuideProgress?.let {
-            it.visibility = if (progress != null) View.VISIBLE else View.GONE
-            if (progress != null) it.progress = progress
-        }
-        val timing = if (current != null) {
-            val start = current.startMs?.let { playerClockFormat.format(java.util.Date(it)) }.orEmpty()
-            val end = current.endMs?.let { playerClockFormat.format(java.util.Date(it)) }.orEmpty()
-            val range = if (start.isNotBlank() && end.isNotBlank()) "$start – $end" else ""
-            val remaining = if (progress != null) current.endMs?.let {
-                "${((it - now).coerceAtLeast(0L) + 59_999L) / 60_000L} dk kaldı"
-            }.orEmpty() else ""
-            listOf(range, remaining).filter { it.isNotBlank() }.joinToString("  •  ")
-        } else ""
-        playerGuideTime?.let {
-            if (it.text.toString() != timing) it.text = timing
-            it.visibility = if (timing.isBlank()) View.GONE else View.VISIBLE
-        }
-    }
-
-    private fun updateGuide(media: Media) {
-        playerGuideJob?.cancel()
-        guideCheckedAt = SystemClock.elapsedRealtime()
-        if (guideMediaId != media.id) guidePrograms = emptyList()
-        guideMediaId = media.id
-        applyGuideText()
-        val profile = source ?: return
-        if (!profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank()) return
-        fun display(programs: List<EpgProgram>) {
-            if (source != profile || playing?.id != media.id || guideMediaId != media.id) return
-            guidePrograms = programs
-            applyGuideText()
-        }
-        val cached = guideCache[media.id]
-        if (cached != null && SystemClock.elapsedRealtime() - cached.first < 120000L) {
-            display(cached.second)
-            return
-        }
-        playerGuideJob = lifecycleScope.launch {
-            try {
-                delay(700L)
-                val programs = withContext(Dispatchers.IO) { api.epg(profile, media) }
-                if (source != profile || playing?.id != media.id) return@launch
-                if (guideCache.size >= 100) guideCache.keys.firstOrNull()?.let { guideCache.remove(it) }
-                guideCache[media.id] = SystemClock.elapsedRealtime() to programs
-                display(programs)
-            } catch (e: CancellationException) { throw e }
-              catch (_: Exception) { /* EPG yoksa video etkilenmez. */ }
-        }
-    }
-
-    private fun monitorPlayback() {
-        val p = player ?: return
-        val media = playing ?: return
-        if (!foreground && !inPictureMode()) return
-        if (p.currentMediaItem?.mediaId != media.id) return
-        val now = SystemClock.elapsedRealtime()
-        if (p.isPlaying) {
-            retryTask?.let(handler::removeCallbacks); retryTask = null
-            bufferingSince = 0L
-            if (stableSince == 0L) stableSince = now
-            if (now - stableSince >= 30000L) retryCount = 0
-            return
-        }
-        stableSince = 0L
-        if (p.playWhenReady && p.playbackState == Player.STATE_BUFFERING) {
-            if (bufferingSince == 0L) bufferingSince = now
-            if (settings.autoReconnect && retryTask == null &&
-                now - bufferingSince >= settings.buffer.stallMs) {
-                bufferingSince = now
-                if (retryCount < 3) scheduleRetry(p, media, "Yayın uzun süredir yükleniyor")
-                else {
-                    playerStatus?.text = "Yayın yüklenemedi • Yenile ile tekrar dene."
-                    showControls(false)
-                }
-            }
-        } else bufferingSince = 0L
-    }
-
-    private fun scheduleRetry(exo: ExoPlayer, media: Media, reason: String) {
-        if (!foreground && !inPictureMode()) return
-        if (!settings.autoReconnect || !exo.playWhenReady || retryCount >= 3) {
-            playerStatus?.text = "$reason • Yenile ile tekrar dene."
-            return
-        }
-        if (retryTask != null) return
-        retryCount++
-        stableSince = 0L
-        playerStatus?.text = "$reason • $retryCount/3"
-        val task = Runnable {
-            retryTask = null
-            if (player === exo && playing?.id == media.id && (foreground || inPictureMode()) &&
-                exo.currentMediaItem?.mediaId == media.id && !isFinishing && !isDestroyed && exo.playWhenReady &&
-                !(exo.playbackState == Player.STATE_READY && exo.playerError == null)) {
-                bufferingSince = SystemClock.elapsedRealtime()
-                val oldPosition = exo.currentPosition.coerceAtLeast(0L)
-                exo.stop()
-                if (media.kind == Kind.LIVE) exo.seekToDefaultPosition()
-                else exo.seekTo(oldPosition)
-                exo.prepare()
-                exo.play()
-            }
-        }
-        retryTask = task
-        handler.postDelayed(task, retryCount * 2500L)
     }
 
     private fun profilePage() {
@@ -3415,7 +3152,7 @@ class MainActivity : AppCompatActivity() {
         watchEntries.remove(media.id)
         prefs.edit().remove("position:${media.id}").apply()
         saveWatchEntries()
-        if (playing == null) render()
+        if (vlcLaunchToken == null) render()
     }
 
     private fun saveItems(name: String, items: Collection<Media>) {
@@ -3429,16 +3166,7 @@ class MainActivity : AppCompatActivity() {
         if (savedFavorites.remove(media.id) == null) { savedFavorites[media.id] = media; toast("Favorilere eklendi") }
         else toast("Favorilerden çıkarıldı")
         saveItems("favorites", savedFavorites.values)
-        val current = playing
-        if (current == null) render()
-        else if (current.kind == Kind.LIVE) {
-            playerFavorite?.text = if (savedFavorites.containsKey(current.id)) "★" else "☆"
-            if (zapScope == LiveScope.FAVORITES) {
-                clearChannelNumber()
-                zapChannels = liveScopeItems(LiveScope.FAVORITES, allLiveChannels(current), current.category)
-                refreshPlayerInfo()
-            }
-        }
+        render()
     }
 
     private fun setEpisodeWatched(media: Media, watched: Boolean) {
@@ -3458,7 +3186,7 @@ class MainActivity : AppCompatActivity() {
                 watchedEpisodes.forEach { put(it) }
             }.toString())
         }.onFailure { toast("İzleme durumu kaydedilemedi.") }
-        if (playing == null) render()
+        if (vlcLaunchToken == null) render()
     }
 
     private fun mediaOptions(media: Media) {
@@ -3520,7 +3248,6 @@ class MainActivity : AppCompatActivity() {
         }
         epgJob?.cancel()
         epgDialog?.dismiss()
-        handler.removeCallbacks(hideControlsTask)
         val dialog = Dialog(this)
         val card = col()
         card.background = shape(0xFF12192B.toInt(), 20)
@@ -3548,7 +3275,6 @@ class MainActivity : AppCompatActivity() {
                 epgDialog = null
                 epgJob?.cancel()
                 epgJob = null
-                if (playing != null && !inPictureMode()) showControls(false)
             }
         }
         dialog.show()
@@ -3559,7 +3285,9 @@ class MainActivity : AppCompatActivity() {
         epgJob = lifecycleScope.launch {
             try {
                 val programs = withContext(Dispatchers.IO) { api.epg(profile, media) }
-                if (!dialog.isShowing) return@launch
+                if (!dialog.isShowing || source?.id != profile.id) return@launch
+                guideCache[media.id] = SystemClock.elapsedRealtime() to programs
+                while (guideCache.size > 60) guideCache.remove(guideCache.keys.first())
                 list.removeAllViews()
                 if (programs.isEmpty()) {
                     add(list, txt("Sağlayıcı bu kanal için program bilgisi sunmuyor.", 15, MUTED))
@@ -3626,100 +3354,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun pipSupported(): Boolean =
-        !isTv && Build.VERSION.SDK_INT >= 26 &&
-            packageManager.hasSystemFeature("android.software.picture_in_picture")
-
-    private fun inPictureMode(): Boolean =
-        Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode
-
-    private fun enterSmallWindow() {
-        if (!pipSupported() || Build.VERSION.SDK_INT < 26 || playing == null) {
-            toast("Bu cihaz küçük pencere özelliğini desteklemiyor.")
-            return
-        }
-        cancelAutoNext()
-        clearChannelNumber()
-        closeChannelPanel(false)
-        hideControls()
-        inPipTransition = true
-        try {
-            val params = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, 9)).build()
-            if (!enterPictureInPictureMode(params)) {
-                inPipTransition = false
-                showControls()
-                toast("Küçük pencereye geçilemedi. Android ayarlarını kontrol et.")
-            }
-        } catch (_: Exception) {
-            inPipTransition = false
-            showControls()
-            toast("Küçük pencereye izin verilmiyor.")
-        }
-    }
-
-    override fun onPictureInPictureModeChanged(
-        isInPictureInPictureMode: Boolean,
-        newConfig: Configuration
-    ) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        inPipTransition = false
-        if (isInPictureInPictureMode) {
-            cancelAutoNext()
-            closeChannelPanel(false)
-            hideControls()
-            tapSurface?.isClickable = false
-            handler.removeCallbacks(progressTask)
-            handler.post(progressTask)
-        } else if (playing != null) {
-            tapSurface?.isClickable = true
-            if (newConfig.orientation != playerLayoutOrientation) {
-                playing?.let {
-                    playerVideo?.player = null
-                    showPlayerUi(it)
-                }
-            } else {
-                showControls()
-                handler.removeCallbacks(progressTask)
-                handler.post(progressTask)
-            }
-        }
-    }
-
-    private fun openMultiScreen() {
-        val current = playing ?: return
-        if (current.kind != Kind.LIVE) return
-        val channels = allLiveChannels(current)
-        if (channels.size < 2) {
-            toast("Çoklu ekran için en az iki kanal gerekir.")
-            return
-        }
-        handler.removeCallbacks(hideControlsTask)
-        AlertDialog.Builder(this)
-            .setTitle("Çoklu ekran")
-            .setMessage("İki canlı yayınla başlayacaksın. Hesabının eşzamanlı bağlantı izni olmalı. Dilersen dört ekrana geçebilirsin.")
-            .setNegativeButton("İptal") { _, _ -> showControls(false) }
-            .setPositiveButton("Başlat") { _, _ ->
-                val p = player ?: return@setPositiveButton
-                resumeAfterMulti = p.playWhenReady
-                cancelDecoderRecovery()
-                retryTask?.let(handler::removeCallbacks)
-                retryTask = null
-                p.stop()
-                MultiScreenSession.put(current, channels)
-                try {
-                    startActivity(Intent(this, MultiScreenActivity::class.java))
-                } catch (_: Exception) {
-                    MultiScreenSession.clear()
-                    resumeAfterMulti = false
-                    p.seekToDefaultPosition()
-                    p.prepare()
-                    p.play()
-                    toast("Çoklu ekran açılamadı.")
-                }
-            }.show()
-    }
-
     private fun immersive(enabled: Boolean) {
         window.decorView.systemUiVisibility = if (enabled || isTv)
             View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
@@ -3760,42 +3394,8 @@ class MainActivity : AppCompatActivity() {
             else -> LiveScope.CATEGORY
         }
         val items = liveScopeItems(requested, all, media.category)
-        zapScope = if (items.none { it.id == media.id } ||
-            (requested == LiveScope.CATEGORY && items.size < 2)) LiveScope.ALL else requested
-        return if (zapScope == requested) items else all
-    }
-
-    private fun latestZapChannel(media: Media): Media? {
-        // If a catalog is loaded, use only its current URLs (except the stream
-        // already playing). Fall back to the session queue during initial loading.
-        val latest = liveIndex[media.id] ?: if (media.id == playing?.id ||
-            !cache.containsKey(Kind.LIVE)) media else return null
-        return latest.takeIf { it.kind == Kind.LIVE && it.url.isNotBlank() && canView(it) }
-    }
-
-    private fun zap(step: Int) {
-        val current = playing ?: return
-        if (current.kind != Kind.LIVE) return
-        if (zapChannels.size < 2) {
-            zapChannels = liveScopeItems(zapScope, allLiveChannels(current), current.category)
-        }
-        val queue = zapChannels
-        if (queue.isNotEmpty()) {
-            val index = (zapNumbers[current.id] ?: if (step > 0) 0 else queue.size + 1) - 1
-            // Keep the chosen queue stable, including recent-channel order, until
-            // another scope is selected. Skip unavailable or newly locked entries.
-            for (offset in 1..queue.size) {
-                val candidateIndex = ((index.toLong() + step.toLong() * offset) % queue.size + queue.size)
-                    .toInt() % queue.size
-                val candidate = latestZapChannel(queue[candidateIndex]) ?: continue
-                if (candidate.id != current.id) {
-                    switchLive(candidate)
-                    return
-                }
-            }
-        }
-        toast("Bu listede değiştirilecek başka kanal yok.")
-        scheduleHide()
+        return if (items.none { it.id == media.id } ||
+            (requested == LiveScope.CATEGORY && items.size < 2)) all else items
     }
 
     private fun rememberMedia(media: Media) {
@@ -3814,81 +3414,6 @@ class MainActivity : AppCompatActivity() {
         saveItems("recent", recent.values)
     }
 
-    private fun switchToLastChannel() {
-        val current = playing ?: return
-        if (current.kind != Kind.LIVE) return
-        val last = recent.values.asSequence()
-            .filter { it.kind == Kind.LIVE && it.id != current.id }
-            .mapNotNull { saved ->
-                liveIndex[saved.id] ?: zapChannels.firstOrNull { it.id == saved.id }
-            }.mapNotNull(::latestZapChannel).firstOrNull()
-        if (last == null) { toast("Henüz başka bir canlı kanal izlenmedi."); return }
-        if (!zapNumbers.containsKey(last.id)) {
-            // The explicit "Son kanal" shortcut may leave the current scope.
-            val all = allLiveChannels(last)
-            val sameGroup = all.filter { it.category == last.category }
-            zapScope = if (sameGroup.size > 1) LiveScope.CATEGORY else LiveScope.ALL
-            zapChannels = if (zapScope == LiveScope.CATEGORY) sameGroup else all
-        }
-        switchLive(last)
-    }
-
-    private fun clearChannelNumber() {
-        handler.removeCallbacks(commitNumberTask)
-        numberEntry = ""
-        numberOverlay?.visibility = View.GONE
-    }
-
-    private fun enterChannelDigit(digit: Int) {
-        if (playing?.kind != Kind.LIVE || inPictureMode() || inPipTransition || channelPanel != null) return
-        // Accept a complete number even when it is invalid; never silently tune a truncated suffix.
-        if (numberEntry.length >= 8) {
-            clearChannelNumber()
-            toast("Geçersiz kanal numarası.")
-            scheduleHide()
-            return
-        }
-        numberEntry += digit.toString()
-        val number = numberEntry.toIntOrNull() ?: 0
-        val candidate = zapChannels.getOrNull(number - 1)?.let(::latestZapChannel)
-        numberOverlay?.let {
-            it.text = "Kanal $numberEntry" + if (candidate != null) "\n${candidate.title}" else ""
-            it.visibility = View.VISIBLE
-        }
-        handler.removeCallbacks(commitNumberTask)
-        handler.removeCallbacks(hideControlsTask)
-        handler.postDelayed(commitNumberTask, 1400L)
-    }
-
-    private fun commitChannelNumber() {
-        val number = numberEntry.toIntOrNull()
-        clearChannelNumber()
-        if (number == null || playing?.kind != Kind.LIVE || channelPanel != null ||
-            !foreground || inPictureMode() || inPipTransition) return
-        val candidate = zapChannels.getOrNull(number - 1)?.let(::latestZapChannel)
-        if (candidate != null) {
-            if (candidate.id == playing?.id) showZapInfo() else switchLive(candidate)
-        } else {
-            toast("Bu listede $number numaralı kanal yok.")
-            scheduleHide()
-        }
-    }
-
-    private fun updatePlaybackLabels(media: Media) {
-        playerTitle?.text = media.title
-        playerLogo?.let {
-            it.visibility = if (media.image.isBlank()) View.GONE else View.VISIBLE
-            loadImage(it, media.image)
-        }
-        playerCategory?.text = media.episode?.let {
-            listOf(it.seriesTitle, it.label()).filter { part -> part.isNotBlank() }.joinToString(" • ")
-        }?.ifBlank { media.category } ?: media.category
-        playerFavorite?.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
-        playerStatus?.text = "Bağlanıyor…"
-        playerQuality?.text = "—"
-        playerStatus?.background = shape(0xD82B354B.toInt(), 7)
-    }
-
     private fun episodeParent(media: Media): Media? {
         val profile = source ?: return null
         val link = media.episode ?: return null
@@ -3904,149 +3429,13 @@ class MainActivity : AppCompatActivity() {
             .firstOrNull { it.id == media.id } ?: media
     }
 
-    private fun nextEpisode(current: Media): Media? {
-        val parent = episodeParent(current) ?: return null
-        val link = current.episode ?: return null
-        val season = link.season ?: return null
-        val number = link.number ?: return null
-        val entries = episodeCache[parent.id] ?: return null
-        // Ambiguous duplicate numbering or unnumbered items must not be guessed.
-        // Use the next explicitly numbered item from the same provider series only.
-        if (entries.none { it.id == current.id && it.episode?.season == season &&
-                it.episode?.number == number }) return null
-        val candidates = entries.filter { it.episode?.seriesStreamId == link.seriesStreamId }
-        if (candidates.any { it.episode?.season == null || it.episode?.number == null }) return null
-        val groups = candidates.groupBy { it.episode?.season to it.episode?.number }
-        if (groups.values.any { it.size > 1 }) return null
-        return candidates.firstOrNull {
-            val next = it.episode
-            val nextSeason = next?.season
-            val nextNumber = next?.number
-            nextSeason != null && nextNumber != null &&
-                (nextSeason > season || (nextSeason == season && nextNumber > number))
-        }?.takeIf { it.url.isNotBlank() && canView(it) }
-    }
-
-    // Allow automatic playback only while the ended episode is still the active,
-    // visible and focused player. No automatic playback from PiP or the background.
-    private fun canAutoAdvance(exo: ExoPlayer, current: Media): Boolean =
-        settings.autoNextEpisode && foreground && activityResumed && hasWindowFocus() &&
-            !isFinishing && !isDestroyed && !inPictureMode() && !inPipTransition &&
-            !controlsHidden && !seekDragging && autoNextPanel != null && channelPanel == null &&
-            player === exo && playing?.id == current.id &&
-            exo.currentMediaItem?.mediaId == current.id &&
-            current.kind == Kind.EPISODE && positionPlayable &&
-            exo.playbackState == Player.STATE_ENDED && exo.playerError == null &&
-            (exo.duration <= 0L || exo.currentPosition >= exo.duration - 2000L) &&
-            exo.playWhenReady
-
-    private fun cancelAutoNext(restoreFocus: Boolean = true) {
-        handler.removeCallbacks(autoNextTick)
-        autoNextPending = null
-        val panel = autoNextPanel ?: return
-        if (panel.visibility == View.VISIBLE) {
-            if (restoreFocus && isTv && panel.hasFocus() && !controlsHidden) primaryControl?.requestFocus()
-            panel.visibility = View.GONE
-        }
-    }
-
-    private fun beginAutoNext(exo: ExoPlayer, current: Media) {
-        if (autoNextPending != null || autoNextOfferedEpisode == current.id || !canAutoAdvance(exo, current)) return
-        val target = nextEpisode(current) ?: return
-        val panel = autoNextPanel ?: return
-        autoNextOfferedEpisode = current.id
-        autoNextPending = AutoNextPending(current.id, target.id,
-            SystemClock.elapsedRealtime() + settings.autoNextSeconds * 1000L)
-        panel.visibility = View.VISIBLE
-        handler.removeCallbacks(hideControlsTask)
-        if (isTv) autoNextCancelButton?.requestFocus()
-        handler.removeCallbacks(autoNextTick)
-        autoNextTick.run()
-    }
-
-    private fun refreshNextEpisode() {
-        val button = playerNextEpisode ?: return
-        val current = playing
-        val next = current?.let { nextEpisode(it) }
-        if (autoNextPending?.let { it.episodeId != current?.id || it.targetId != next?.id } == true) {
-            cancelAutoNext()
-        }
-        // Do not leave remote focus on a disappearing control.
-        if (next == null && button.hasFocus()) primaryControl?.requestFocus()
-        button.visibility = if (next != null) View.VISIBLE else View.GONE
-        button.isEnabled = next != null
-        button.contentDescription = next?.let {
-            "Sonraki bölüm: ${it.episode?.label().orEmpty()} ${it.title}"
-        } ?: "Sonraki bölüm"
-    }
-
-    private fun advanceEpisode(expectedId: String? = null) {
-        val current = playing ?: return
-        val exo = player ?: return
-        val target = nextEpisode(current) ?: return
-        if (expectedId != null && target.id != expectedId) return
-        cancelAutoNext()
-        savePosition()
-        prepareMedia(exo, target, resumePosition(target))
-        showControls()
-    }
-
-    private fun prepareMedia(exo: ExoPlayer, media: Media, position: Long) {
-        // Auto fallback is local to the current item: new channels/episodes
-        // start in the selected default mode rather than inheriting a slow decoder.
-        val preferred = preferredDecoder()
-        if (playing?.id != media.id && decoderEngine != preferred &&
-            replacePlaybackEngine(exo, media, position, preferred)) return
-        prepareMediaItem(exo, media, position)
-    }
-
-    private fun prepareMediaItem(exo: ExoPlayer, media: Media, position: Long, autoPlay: Boolean = true) {
-        cancelDecoderRecovery()
-        cancelAutoNext()
-        autoNextOfferedEpisode = null
-        retryTask?.let(handler::removeCallbacks)
-        retryTask = null
-        retryCount = 0
-        bufferingSince = 0L; stableSince = 0L
-        positionPlayable = false
-        lastPositionSave = SystemClock.elapsedRealtime()
-        playing = media
-        updatePlaybackLabels(media)
-        updateGuide(media)
-        rememberMedia(media)
-        val item = MediaItem.Builder().setMediaId(media.id).setUri(media.url).apply {
-            if (media.hls || media.url.toHttpUrlOrNull()?.encodedPath?.endsWith(".m3u8", true) == true)
-                setMimeType(MimeTypes.APPLICATION_M3U8)
-        }.build()
-        exo.setMediaItem(item)
-        if (position > 0 && media.kind != Kind.LIVE) exo.seekTo(position)
-        exo.playWhenReady = autoPlay
-        exo.prepare()
-        refreshNextEpisode()
-        episodeParent(media)?.let { parent ->
-            if (!episodeCache.containsKey(parent.id)) fetchEpisodes(parent, display = false)
-        }
-    }
-
-    private fun switchLive(media: Media) {
-        if (media.kind != Kind.LIVE || media.url.isBlank() || !canView(media)) return
-        val exo = player ?: return
-        if (playing?.id == media.id) return
-        clearChannelNumber()
-        // Keep one player/one selected stream; ExoPlayer replaces its media item.
-        prepareMedia(exo, media, 0)
-        showZapInfo()
-    }
-
-    // Pass a private in-process session, not provider credentials in Intent extras.
-    private fun launchVlc(media: Media, position: Long, forceSoftware: Boolean = false): Boolean {
+    private fun launchVlc(media: Media, position: Long): Boolean {
         val profile = source ?: return false
         if (vlcLaunchToken != null || isFinishing || isDestroyed || !canView(media) ||
             media.kind == Kind.SERIES || !media.id.startsWith("${profile.id}:") ||
             media.url.toHttpUrlOrNull() == null) return false
         val candidates = when (media.kind) {
-            Kind.LIVE -> if (playing?.id == media.id && zapChannels.isNotEmpty())
-                zapChannels.mapNotNull(::latestZapChannel) else initialZapList(media)
+            Kind.LIVE -> initialZapList(media)
             Kind.EPISODE -> {
                 val link = media.episode
                 val entries = episodeParent(media)?.let { episodeCache[it.id] }.orEmpty()
@@ -4064,9 +3453,13 @@ class MainActivity : AppCompatActivity() {
             it.id.startsWith("${profile.id}:") && canView(it) && it.url.toHttpUrlOrNull() != null }
         val queue = (if (allowed.any { it.id == media.id }) allowed else listOf(media) + allowed)
             .distinctBy { it.id }
-        val session = VlcPlaybackSession.Request(profile.id, generation, media,
-            position.coerceAtLeast(0L), queue,
-            watchEntries.mapValues { it.value.position }, savedFavorites.keys.toSet(), forceSoftware)
+        val allChannels = if (media.kind == Kind.LIVE) allLiveChannels(media).filter {
+            it.id.startsWith("${profile.id}:") && canView(it) && it.url.toHttpUrlOrNull() != null
+        } else emptyList()
+        val session = VlcPlaybackSession.Request(profile, generation, media,
+            position.coerceAtLeast(0L), queue, allChannels,
+            watchEntries.mapValues { it.value.position }, savedFavorites.keys.toSet(),
+            recent.values.filter { it.kind == Kind.LIVE }.map { it.id })
         rememberBrowse()
         homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         catalogSearchJob?.cancel()
@@ -4074,19 +3467,14 @@ class MainActivity : AppCompatActivity() {
         launchLastChannel = false
         VlcPlaybackSession.begin(session)
         vlcLaunchToken = session.token
-        // Native decoders are not allocated until ExoPlayer is released.
-        releasePlayer()
-        playing = null; controlsHidden = false
-        manualExoSession = false
-        if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        immersive(false)
+        // Only VlcPlaybackActivity owns a native player. Browsing stays intact.
         try {
             vlcPlaybackLauncher.launch(Intent(this, VlcPlaybackActivity::class.java)
                 .putExtra(VlcPlaybackSession.EXTRA_TOKEN, session.token))
         } catch (_: Exception) {
             VlcPlaybackSession.consume(session.token); vlcLaunchToken = null
-            toast("LibVLC ekranı açılamadı. ExoPlayer'a dönülüyor.")
-            startPlayer(media, position, forceExo = true)
+            toast("Oynatıcı açılamadı.")
+            render()
         }
         return true
     }
@@ -4096,7 +3484,7 @@ class MainActivity : AppCompatActivity() {
         vlcLaunchToken = null
         val result = VlcPlaybackSession.consume(token)
         val profile = source
-        if (result == null || profile == null || result.request.profileId != profile.id ||
+        if (result == null || profile == null || result.request.profile.id != profile.id ||
             result.request.generation != generation) { render(); return }
         fun valid(media: Media) = media.id.startsWith("${profile.id}:") && canView(media)
         var watchChanged = false
@@ -4135,7 +3523,7 @@ class MainActivity : AppCompatActivity() {
         }
         flushRecent()
         if (result.favorites.isNotEmpty()) {
-            val byId = (result.request.playlist + result.media).associateBy { it.id }
+            val byId = (result.request.playlist + result.request.allChannels + result.favoriteMedia + result.media).associateBy { it.id }
             result.favorites.forEach { (id, added) ->
                 val media = byId[id]
                 if (media != null && valid(media)) {
@@ -4144,380 +3532,16 @@ class MainActivity : AppCompatActivity() {
             }
             saveItems("favorites", savedFavorites.values)
         }
-        if (result.returnToExo && valid(result.media))
-            startPlayer(result.media, result.position, forceExo = true)
-        else render()
+        render()
+        scheduleDashboardLoads()
+        refreshDueCatalogs()
     }
 
-    private fun startPlayer(requestedMedia: Media, position: Long, forceExo: Boolean = false) {
+    private fun startPlayer(requestedMedia: Media, position: Long) {
         val media = enrichedEpisode(requestedMedia)
-        homeHeroTask?.let(handler::removeCallbacks); homeHeroTask = null
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         if (vlcLaunchToken != null) return
-        if (!forceExo && settings.engine == NeoEngine.VLC && launchVlc(media, position)) return
-        rememberBrowse()
-        catalogSearchJob?.cancel()
-        releasePlayer()
-        manualExoSession = forceExo
-        controlsHidden = false
-        pictureMode = settings.pictureMode
-        zapChannels = if (media.kind == Kind.LIVE) initialZapList(media) else emptyList()
-        playing = media
-        decoderEngine = preferredDecoder()
-        val exo = try { createPlaybackEngine(decoderEngine) }
-        catch (_: Exception) {
-            closePlayer()
-            toast("Oynatıcı başlatılamadı. Decoder ayarını kontrol et.")
-            return
-        }
-        player = exo
-        if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        showPlayerUi(media)
-        listenToPlayback(exo)
-        prepareMedia(exo, media, position)
-    }
-
-    private fun preferredDecoder(): NeoDecoder =
-        if (settings.decoder == NeoDecoder.AUTO) NeoDecoder.STANDARD else settings.decoder
-
-    private fun createPlaybackEngine(mode: NeoDecoder): ExoPlayer {
-        val buffer = settings.buffer
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(buffer.minMs, buffer.maxMs, buffer.startMs, buffer.rebufferMs)
-            .build()
-        val renderers = DefaultRenderersFactory(this).setEnableDecoderFallback(true)
-        // Legacy synchronous MediaCodec mode helps some TV-box vendor drivers.
-        if (mode == NeoDecoder.COMPATIBLE || mode == NeoDecoder.SOFTWARE) {
-            renderers.forceDisableMediaCodecAsynchronousQueueing()
-        }
-        if (mode == NeoDecoder.SOFTWARE) {
-            // Prefer installed Android software codecs when present, but retain
-            // the platform's other candidates and secure/tunneling requirements.
-            renderers.setMediaCodecSelector(MediaCodecSelector { mime, secure, tunneling ->
-                MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
-                    .sortedByDescending { it.softwareOnly }
-            })
-        }
-        return ExoPlayer.Builder(this, renderers).setLoadControl(loadControl).build()
-    }
-
-    private fun cancelDecoderRecovery() {
-        decoderRecoveryTask?.let(handler::removeCallbacks)
-        decoderRecoveryTask = null
-    }
-
-    // Rebuild renderers for the current stream without rebuilding its screen,
-    // losing its position, changing channel scope, or reserving a second decoder.
-    private fun replacePlaybackEngine(old: ExoPlayer, media: Media, position: Long,
-                                      mode: NeoDecoder, autoPlay: Boolean = true): Boolean {
-        if (player !== old || !canView(media) || isFinishing || isDestroyed) return false
-        val next = try { createPlaybackEngine(mode) }
-        catch (_: Exception) { toast("Decoder modu başlatılamadı."); return false }
-        cancelDecoderRecovery()
-        retryTask?.let(handler::removeCallbacks); retryTask = null
-        cancelAutoNext(restoreFocus = false)
-        val selection = old.trackSelectionParameters
-        if (playing?.id == media.id && positionPlayable) savePosition()
-        // New player is idle until the old player and decoder have been released.
-        player = null
-        playerVideo?.player = null
-        old.release()
-        decoderEngine = mode
-        player = next
-        next.trackSelectionParameters = selection
-        playerVideo?.player = next
-        listenToPlayback(next)
-        prepareMediaItem(next, media, position, autoPlay)
-        showControls(false)
-        return true
-    }
-
-    private fun isDecoderFailure(code: Int): Boolean = when (code) {
-        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
-        PlaybackException.ERROR_CODE_DECODING_FAILED,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> true
-        else -> false
-    }
-
-    private fun decoderErrorMessage(code: Int): String = when (code) {
-        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> "Decoder başlatılamadı ($code)"
-        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED -> "Decoder listesi alınamadı ($code)"
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> "Cihazın codec kapasitesi yetersiz ($code)"
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> "Desteklenmeyen ses/görüntü biçimi ($code)"
-        else -> "Ses/görüntü çözülemedi ($code)"
-    }
-
-    private fun tryVlcFallback(exo: ExoPlayer, media: Media, code: Int): Boolean {
-        if (settings.engine != NeoEngine.AUTO || manualExoSession || !foreground ||
-            inPictureMode() || inPipTransition || !exo.playWhenReady || !canView(media) ||
-            isFinishing || isDestroyed || decoderDialog?.isShowing == true ||
-            media.url.toHttpUrlOrNull() == null) return false
-        if (decoderRecoveryTask != null) return true
-        retryTask?.let(handler::removeCallbacks); retryTask = null
-        playerStatus?.text = "${decoderErrorMessage(code)} • LibVLC deneniyor"
-        handler.removeCallbacks(hideControlsTask)
-        val task = Runnable {
-            decoderRecoveryTask = null
-            if (player !== exo || playing?.id != media.id || !foreground ||
-                inPictureMode() || inPipTransition || !exo.playWhenReady ||
-                settings.engine != NeoEngine.AUTO || manualExoSession ||
-                !canView(media) || isFinishing || isDestroyed) return@Runnable
-            val error = exo.playerError ?: return@Runnable
-            if (!isDecoderFailure(error.errorCode)) return@Runnable
-            val position = if (media.kind == Kind.LIVE) 0L else exo.currentPosition.coerceAtLeast(0L)
-            if (!launchVlc(media, position, forceSoftware = true) &&
-                !tryDecoderRecovery(exo, media, code)) {
-                playerStatus?.text = "${decoderErrorMessage(code)} • Motor veya Yenile"
-                showControls(false)
-            }
-        }
-        decoderRecoveryTask = task
-        handler.postDelayed(task, 350L)
-        return true
-    }
-
-    private fun motorDialog() {
-        val old = player ?: return
-        val media = playing ?: return
-        cancelDecoderRecovery()
-        handler.removeCallbacks(hideControlsTask)
-        AlertDialog.Builder(this).setTitle("Oynatma motoru · ExoPlayer")
-            .setItems(arrayOf("LibVLC ile aç (yazılım)", "LibVLC ile aç (ayarları kullan)",
-                "ExoPlayer decoder ayarı")) { d, index ->
-                d.dismiss()
-                if (player !== old || playing?.id != media.id) return@setItems
-                if (index == 2) decoderModeDialog()
-                else if (!launchVlc(media, if (media.kind == Kind.LIVE) 0L else old.currentPosition,
-                        forceSoftware = index == 0)) toast("LibVLC bu yayın için açılamadı.")
-            }.setNegativeButton("İptal", null).show()
-    }
-
-    private fun tryDecoderRecovery(exo: ExoPlayer, media: Media, code: Int): Boolean {
-        if (settings.decoder != NeoDecoder.AUTO || (!foreground && !inPictureMode()) ||
-            !exo.playWhenReady || !canView(media) || decoderDialog?.isShowing == true) return false
-        // At most two runtime attempts per media item (normal -> sync -> software).
-        val nextMode = when (decoderEngine) {
-            NeoDecoder.STANDARD -> NeoDecoder.COMPATIBLE
-            NeoDecoder.COMPATIBLE -> NeoDecoder.SOFTWARE
-            else -> return false
-        }
-        if (decoderRecoveryTask != null) return true
-        retryTask?.let(handler::removeCallbacks); retryTask = null
-        playerStatus?.text = "${decoderErrorMessage(code)} • ${nextMode.shortLabel} deneniyor"
-        handler.removeCallbacks(hideControlsTask)
-        val task = Runnable {
-            decoderRecoveryTask = null
-            if (player !== exo || playing?.id != media.id ||
-                exo.currentMediaItem?.mediaId != media.id || !exo.playWhenReady ||
-                (!foreground && !inPictureMode()) || isFinishing || isDestroyed ||
-                settings.decoder != NeoDecoder.AUTO || !canView(media)) return@Runnable
-            val error = exo.playerError ?: return@Runnable
-            if (!isDecoderFailure(error.errorCode)) return@Runnable
-            val position = if (media.kind == Kind.LIVE) 0L else exo.currentPosition.coerceAtLeast(0L)
-            if (!replacePlaybackEngine(exo, media, position, nextMode)) {
-                playerStatus?.text = "${decoderErrorMessage(code)} • Motor veya Yenile"
-                showControls(false)
-            }
-        }
-        decoderRecoveryTask = task
-        handler.postDelayed(task, 350L)
-        return true
-    }
-
-    private fun decoderModeDialog() {
-        val old = player ?: return
-        val media = playing ?: return
-        if (decoderDialog?.isShowing == true) return
-        cancelDecoderRecovery()
-        val options = NeoDecoder.values()
-        handler.removeCallbacks(hideControlsTask)
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Decoder modu · ${decoderEngine.shortLabel}")
-            .setSingleChoiceItems(options.map { it.label }.toTypedArray(), options.indexOf(settings.decoder)) { d, index ->
-                d.dismiss()
-                if (player !== old || playing?.id != media.id) return@setSingleChoiceItems
-                val selected = options[index]
-                val position = if (media.kind == Kind.LIVE) 0L else old.currentPosition.coerceAtLeast(0L)
-                val previous = settings.decoder
-                settings.decoder = selected
-                if (!replacePlaybackEngine(old, media, position, preferredDecoder(),
-                        old.playWhenReady || old.playerError != null)) settings.decoder = previous
-            }
-            .setNegativeButton("İptal", null).create()
-        decoderDialog = dialog
-        dialog.setOnDismissListener {
-            if (decoderDialog === dialog) decoderDialog = null
-            if (player === old && playing?.id == media.id) {
-                old.playerError?.let { error ->
-                    if (isDecoderFailure(error.errorCode) &&
-                        !tryVlcFallback(old, media, error.errorCode)) tryDecoderRecovery(old, media, error.errorCode)
-                }
-            }
-            scheduleHide()
-        }
-        dialog.show()
-    }
-
-    private fun listenToPlayback(exo: ExoPlayer) {
-        exo.addListener(object : Player.Listener {
-            override fun onPlaybackStateChanged(state: Int) {
-                val current = playing ?: return
-                if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
-                if (state != Player.STATE_ENDED) cancelAutoNext()
-                if (state == Player.STATE_READY) {
-                    positionPlayable = true
-                    retryTask?.let(handler::removeCallbacks); retryTask = null
-                }
-                if (state == Player.STATE_IDLE && exo.playerError != null) return
-                playerStatus?.text = when (state) {
-                    Player.STATE_BUFFERING -> when {
-                        retryCount > 0 -> "Yeniden bağlanıyor • $retryCount/3"
-                        decoderEngine != NeoDecoder.STANDARD -> "${decoderEngine.shortLabel} • Bağlanıyor…"
-                        else -> "Bağlanıyor…"
-                    }
-                    Player.STATE_READY -> if (current.kind == Kind.LIVE) "CANLI" else "Oynatılıyor"
-                    Player.STATE_ENDED -> "Yayın sona erdi"
-                    else -> "Hazır"
-                }
-                playerStatus?.background = shape(
-                    if (state == Player.STATE_READY && current.kind == Kind.LIVE)
-                        0xFFC43251.toInt() else 0xD82B354B.toInt(), 7)
-                refreshPlayerInfo()
-                if (state == Player.STATE_ENDED) {
-                    showControls()
-                    if (current.kind == Kind.LIVE) scheduleRetry(exo, current, "Yayın sona erdi")
-                    else {
-                        savePosition()
-                        if (current.kind == Kind.EPISODE && positionPlayable) {
-                            setEpisodeWatched(current, true)
-                            playerStatus?.text = "Bölüm tamamlandı"
-                        }
-                        refreshNextEpisode()
-                        beginAutoNext(exo, current)
-                    }
-                } else scheduleHide()
-            }
-            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (player !== exo) return
-                if (!playWhenReady) {
-                    cancelDecoderRecovery()
-                    cancelAutoNext()
-                }
-                refreshPlayerInfo()
-                scheduleHide()
-            }
-            override fun onPlayerError(error: PlaybackException) {
-                val current = playing ?: return
-                if (player !== exo || exo.currentMediaItem?.mediaId != current.id) return
-                cancelAutoNext()
-                showControls()
-                val http = generateSequence(error.cause) { it.cause }.take(10)
-                    .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
-                    .firstOrNull()?.responseCode
-                when {
-                    http == 401 || http == 403 -> playerStatus?.text = "Yayın erişimi reddedildi ($http)."
-                    http == 404 || http == 410 -> playerStatus?.text = "Yayın bulunamadı ($http)."
-                    http == 429 -> playerStatus?.text = "Sağlayıcı istek sınırı. Daha sonra yenile."
-                    isDecoderFailure(error.errorCode) -> {
-                        if (!tryVlcFallback(exo, current, error.errorCode) &&
-                            !tryDecoderRecovery(exo, current, error.errorCode))
-                            playerStatus?.text = "${decoderErrorMessage(error.errorCode)} • Motor veya Yenile"
-                    }
-                    error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ->
-                        playerStatus?.text = "${decoderErrorMessage(error.errorCode)} • Yenile"
-                    error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW && current.kind == Kind.LIVE ->
-                        scheduleRetry(exo, current, "Canlı yayın konumu yenileniyor")
-                    http != null && http in 500..599 -> scheduleRetry(exo, current, "Sağlayıcı yanıt vermiyor")
-                    error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
-                        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
-                        error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ->
-                        scheduleRetry(exo, current, "Bağlantı kesildi")
-                    else -> playerStatus?.text = "Yayın açılamadı (${error.errorCode}). Yenile ile tekrar dene."
-                }
-            }
-        })
-    }
-
-    private fun playerGradient(top: Boolean): GradientDrawable =
-        GradientDrawable(
-            if (top) GradientDrawable.Orientation.TOP_BOTTOM
-            else GradientDrawable.Orientation.BOTTOM_TOP,
-            intArrayOf(0xF0121727.toInt(), 0xC0121727.toInt(), Color.TRANSPARENT)
-        )
-
-    private fun playerButton(label: String, description: String, primary: Boolean = false,
-                             action: () -> Unit): TextView {
-        val v = txt(label, if (isTv) 17 else 14, WHITE, true)
-        v.gravity = Gravity.CENTER
-        v.minHeight = dp(if (isTv) 52 else 44)
-        v.minWidth = dp(44)
-        v.setPadding(dp(10), dp(6), dp(10), dp(6))
-        v.background = selector(if (primary) PURPLE else 0xBE222B40.toInt(), 14)
-        v.contentDescription = description
-        v.isFocusable = true
-        v.isClickable = true
-        v.setOnClickListener {
-            cancelAutoNext()
-            clearChannelNumber()
-            showControls(false)
-            action()
-        }
-        v.setOnFocusChangeListener { _, focused ->
-            if (focused && !controlsHidden && channelPanel == null) scheduleHide()
-        }
-        return v
-    }
-
-    private fun scheduleHide() {
-        if (autoNextPending != null) { handler.removeCallbacks(hideControlsTask); return }
-        if (controlsHidden || numberEntry.isNotEmpty() || inPictureMode() || inPipTransition ||
-            epgDialog?.isShowing == true || decoderDialog?.isShowing == true) return
-        handler.removeCallbacks(hideControlsTask)
-        if (settings.controlSeconds == 0) return
-        val p = player ?: return
-        if (channelPanel == null && p.playerError == null &&
-            p.playbackState == Player.STATE_READY && p.playWhenReady) {
-            handler.postDelayed(hideControlsTask, settings.controlSeconds * 1000L)
-        }
-    }
-
-    private fun showControls(focus: Boolean = true) {
-        if (playing == null || channelPanel != null || inPictureMode() || inPipTransition) return
-        controlsHidden = false
-        if (isTv) tapSurface?.isFocusable = false
-        (overlayTop as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-        overlayTop?.visibility = View.VISIBLE
-        overlayBottom?.visibility = View.VISIBLE
-        refreshPlayerInfo()
-        if (isTv && focus) primaryControl?.requestFocus()
-        scheduleHide()
-    }
-
-    private fun hideControls() {
-        cancelAutoNext(restoreFocus = false)
-        handler.removeCallbacks(hideControlsTask)
-        if (channelPanel != null) return
-        controlsHidden = true
-        tapSurface?.isFocusable = true
-        overlayTop?.visibility = View.GONE
-        overlayBottom?.visibility = View.GONE
-        if (isTv) tapSurface?.requestFocus()
-    }
-
-    private fun showZapInfo() {
-        if (!controlsHidden) {
-            showControls(false)
-            return
-        }
-        if (inPictureMode() || inPipTransition || channelPanel != null) return
-        // Keep DPAD focus on the video while only the information strip is visible.
-        (overlayTop as? ViewGroup)?.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-        overlayTop?.visibility = View.VISIBLE
-        overlayBottom?.visibility = View.GONE
-        refreshPlayerInfo()
-        handler.removeCallbacks(hideControlsTask)
-        handler.postDelayed(hideControlsTask, 3500L)
+        if (!launchVlc(media, position)) toast("Bu içerik için oynatma adresi bulunamadı.")
     }
 
     private fun playbackTime(ms: Long): String {
@@ -4529,877 +3553,20 @@ class MainActivity : AppCompatActivity() {
         else "%02d:%02d".format(minutes, remainder)
     }
 
-    private fun refreshPlayerInfo() {
-        val p = player ?: return
-        val media = playing ?: return
-        val categoryLabel = if (media.kind == Kind.LIVE) {
-            val number = zapNumbers[media.id] ?: 0
-            val scopeName = when (zapScope) {
-                LiveScope.FAVORITES -> "Favoriler"
-                LiveScope.RECENT -> "Son kanallar"
-                LiveScope.CATEGORY -> media.category
-                LiveScope.ALL -> media.category
-            }
-            if (number > 0) "Kanal $number · $scopeName" else scopeName
-        } else media.episode?.let {
-            listOf(it.seriesTitle, it.label()).filter { part -> part.isNotBlank() }.joinToString(" • ")
-        }?.ifBlank { media.category } ?: media.category
-        playerCategory?.let { if (it.text.toString() != categoryLabel) it.text = categoryLabel }
-        val sameMedia = p.currentMediaItem?.mediaId == media.id
-        val height = if (sameMedia && p.playbackState == Player.STATE_READY && p.playerError == null) p.videoSize.height else 0
-        val resolution = if (height >= 2160) "4K" else if (height > 0) "${height}p" else "—"
-        val quality = if (decoderEngine == NeoDecoder.STANDARD) resolution
-            else "$resolution · ${decoderEngine.shortLabel}"
-        playerQuality?.let { if (it.text.toString() != quality) it.text = quality }
-        if (media.kind == Kind.LIVE && overlayTop?.visibility == View.VISIBLE) applyGuideText()
-        if (sameMedia && p.playbackState == Player.STATE_READY && p.playerError == null && retryTask == null) {
-            val label = if (!p.playWhenReady) "Duraklatıldı" else if (media.kind == Kind.LIVE) "● CANLI" else "Oynatılıyor"
-            playerStatus?.let { if (it.text.toString() != label) it.text = label }
-        }
-        if (media.kind == Kind.LIVE) return
-        val active = p.playWhenReady && p.playbackState != Player.STATE_ENDED
-        playerPlayPause?.text = if (active) "Ⅱ" else "▶"
-        playerPlayPause?.contentDescription = if (active) "Duraklat" else "Oynat"
-        val duration = p.duration
-        val seekable = p.isCurrentMediaItemSeekable && duration > 0L
-        playerSeek?.isEnabled = seekable
-        if (!seekDragging && seekable) {
-            playerSeek?.progress = ((p.currentPosition.coerceIn(0L, duration).toDouble() /
-                duration.toDouble()) * 1000.0).toInt()
-        }
-        playerTime?.text = if (duration > 0L) {
-            "${playbackTime(p.currentPosition)}  /  ${playbackTime(duration)}"
-        } else playbackTime(p.currentPosition)
-    }
-
-    private fun togglePlayback() {
-        cancelAutoNext()
-        val p = player ?: return
-        if (p.playbackState == Player.STATE_ENDED) {
-            autoNextOfferedEpisode = null
-            p.seekToDefaultPosition()
-            p.play()
-        } else if (p.playWhenReady) {
-            retryTask?.let(handler::removeCallbacks); retryTask = null
-            bufferingSince = 0L; stableSince = 0L
-            p.pause()
-        } else {
-            if (p.playbackState == Player.STATE_ENDED) p.seekToDefaultPosition()
-            if (p.playerError != null) p.prepare()
-            p.play()
-        }
-        refreshPlayerInfo()
-        scheduleHide()
-    }
-
-    private fun reloadPlayback() {
-        cancelDecoderRecovery()
-        cancelAutoNext()
-        retryCount = 0
-        bufferingSince = 0L; stableSince = 0L
-        retryTask?.let(handler::removeCallbacks)
-        retryTask = null
-        player?.let { p ->
-            val oldPosition = p.currentPosition.coerceAtLeast(0L)
-            val media = playing
-            // Explicit refresh can start a fresh bounded codec attempt sequence.
-            if (media != null && p.playerError?.let { isDecoderFailure(it.errorCode) } == true &&
-                replacePlaybackEngine(p, media, if (media.kind == Kind.LIVE) 0L else oldPosition,
-                    preferredDecoder())) return
-            p.stop()
-            if (playing?.kind == Kind.LIVE) p.seekToDefaultPosition()
-            else p.seekTo(oldPosition)
-            p.prepare()
-            p.play()
-        }
-    }
-
-    private fun changePictureMode() {
-        pictureMode = (pictureMode + 1) % 3
-        settings.pictureMode = pictureMode
-        applyPictureMode()
-        toast(when (pictureMode) {
-            1 -> "Ekranı doldur • kırpabilir"
-            2 -> "Uzat • oranı değiştirebilir"
-            else -> "Orijinal görüntü oranı"
-        })
-    }
-
-    private fun applyPictureMode() {
-        playerVideo?.resizeMode = when (pictureMode) {
-            1 -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-            2 -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FILL
-            else -> androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
-        }
-    }
-
-    // Ayni oynatici hem dokunma hem kumanda ile kullanilir.
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (playing != null && player != null && channelPanel == null) {
-            val key = event.keyCode
-            val firstDown = event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0
-            if (event.action == KeyEvent.ACTION_UP && consumedRevealKey == key) {
-                consumedRevealKey = -1
-                return true
-            }
-
-            if (playing?.kind == Kind.LIVE && !inPictureMode() && !inPipTransition) {
-                if (isTv) {
-                    val digit = when (key) {
-                        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> key - KeyEvent.KEYCODE_0
-                        in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> key - KeyEvent.KEYCODE_NUMPAD_0
-                        else -> -1
-                    }
-                    if (digit >= 0) {
-                        if (firstDown) enterChannelDigit(digit)
-                        return true
-                    }
-                    if (numberEntry.isNotEmpty() && key in listOf(KeyEvent.KEYCODE_DPAD_CENTER,
-                            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BACK)) {
-                        if (firstDown) {
-                            consumedRevealKey = key
-                            if (key == KeyEvent.KEYCODE_BACK) { clearChannelNumber(); scheduleHide() }
-                            else commitChannelNumber()
-                        }
-                        return true
-                    }
-                    if (key == KeyEvent.KEYCODE_LAST_CHANNEL) {
-                        if (firstDown) { clearChannelNumber(); switchToLastChannel() }
-                        return true
-                    }
-                }
-                val delta = when (key) {
-                    KeyEvent.KEYCODE_CHANNEL_UP -> 1
-                    KeyEvent.KEYCODE_CHANNEL_DOWN -> -1
-                    KeyEvent.KEYCODE_DPAD_UP -> if (isTv && controlsHidden) 1 else 0
-                    KeyEvent.KEYCODE_DPAD_DOWN -> if (isTv && controlsHidden) -1 else 0
-                    else -> 0
-                }
-                if (delta != 0) {
-                    if (firstDown) {
-                        consumedRevealKey = key
-                        clearChannelNumber()
-                        zap(delta)
-                        // Tam ekranda art arda kanal degistirilebilir.
-                        showZapInfo()
-                    }
-                    return true
-                }
-                if (isTv && key == KeyEvent.KEYCODE_MENU) {
-                    if (firstDown) showChannelPicker()
-                    return true
-                }
-            }
-            if (key == KeyEvent.KEYCODE_MEDIA_NEXT && playing?.kind == Kind.EPISODE &&
-                !inPictureMode() && !inPipTransition) {
-                if (firstDown) {
-                    cancelAutoNext()
-                    advanceEpisode()
-                }
-                return true
-            }
-            if (key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
-                if (firstDown) togglePlayback()
-                return true
-            }
-            if (isTv && controlsHidden && key in listOf(
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
-                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN)) {
-                if (firstDown) {
-                    consumedRevealKey = key
-                    showControls()
-                }
-                return true
-            }
-            if (event.action == KeyEvent.ACTION_DOWN) scheduleHide()
-        }
-        return super.dispatchKeyEvent(event)
-    }
-
-    private fun showPlayerUi(media: Media) {
-        cancelAutoNext(restoreFocus = false)
-        autoNextPanel = null; autoNextText = null; autoNextCancelButton = null
-        playerLayoutOrientation = resources.configuration.orientation
-        clearChannelNumber()
-        numberOverlay = null
-        playerClock = null; playerGuideTime = null; playerGuideProgress = null
-        handler.removeCallbacks(hideControlsTask)
-        handler.removeCallbacks(progressTask)
-        channelPanel = null
-        seekDragging = false
-        playerSeek = null
-        playerTime = null
-        playerPlayPause = null
-        playerNextEpisode = null
-        val container = FrameLayout(this)
-        container.setBackgroundColor(Color.BLACK)
-        playerFrame = container
-
-        // Video her zaman ekranin tamaminda. Kontroller alan kaplamaz.
-        val video = PlayerView(this)
-        video.player = player
-        video.useController = false
-        video.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
-        video.setBackgroundColor(Color.BLACK)
-        video.isFocusable = false
-        playerVideo = video
-        container.addView(video, FrameLayout.LayoutParams(-1, -1))
-        applyPictureMode()
-
-        // PlayerView kendi dokunma kontrolunu kapattigimizda da tiklama calissin.
-        val surface = View(this)
-        surface.isFocusable = true
-        surface.isClickable = true
-        surface.contentDescription = "Oynatıcı kontrollerini göster veya gizle"
-        surface.setOnClickListener {
-            if (autoNextPending != null) {
-                cancelAutoNext()
-                showControls(false)
-            } else if (controlsHidden) showControls() else hideControls()
-        }
-        tapSurface = surface
-        container.addView(surface, FrameLayout.LayoutParams(-1, -1))
-
-        val margin = if (isTv) 28 else 14
-        val top = col()
-        top.background = playerGradient(true)
-        top.setPadding(dp(margin), dp(if (isTv) 20 else 12), dp(margin), dp(34))
-        val header = row()
-        header.addView(playerButton("‹", "Oynatıcıdan çık") { closePlayer() })
-        playerLogo = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            background = shape(PANEL, 10)
-            visibility = if (media.image.isBlank()) View.GONE else View.VISIBLE
-        }
-        header.addView(playerLogo!!, LinearLayout.LayoutParams(dp(if (isTv) 60 else 44), dp(if (isTv) 48 else 36))
-            .apply { marginStart = dp(8) })
-        loadImage(playerLogo!!, media.image)
-        val textBlock = col()
-        textBlock.setPadding(dp(12), 0, dp(8), 0)
-        playerCategory = txt(media.category, 12, LAVENDER, true)
-        playerCategory?.maxLines = 1
-        add(textBlock, playerCategory!!, bottom = 3)
-        playerTitle = txt(media.title, if (isTv) 23 else 19, WHITE, true)
-        playerTitle?.maxLines = 2
-        playerTitle?.ellipsize = android.text.TextUtils.TruncateAt.END
-        add(textBlock, playerTitle!!)
-        header.addView(textBlock, LinearLayout.LayoutParams(0, -2, 1f))
-        val favorite = playerButton(
-            if (savedFavorites.containsKey(media.id)) "★" else "☆",
-            "Favorilere ekle veya çıkar"
-        ) {
-            playing?.let {
-                toggleFavorite(it)
-                playerFavorite?.text = if (savedFavorites.containsKey(it.id)) "★" else "☆"
-            }
-        }
-        playerFavorite = favorite
-        if (media.kind == Kind.LIVE) {
-            header.addView(playerButton("▣", "Çoklu ekran") { openMultiScreen() },
-                LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        }
-        if (pipSupported()) {
-            header.addView(playerButton("PiP", "Resim içinde resim") { enterSmallWindow() },
-                LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-        }
-        header.addView(favorite)
-        add(top, header, bottom = 9)
-
-        val metadata = row()
-        playerStatus = txt("Bağlanıyor…", 11, WHITE, true)
-        playerStatus?.setPadding(dp(9), dp(5), dp(9), dp(5))
-        playerStatus?.background = shape(0xD82B354B.toInt(), 7)
-        playerStatus?.maxLines = 2
-        playerStatus?.maxWidth = dp(if (isTv) 390 else 230)
-        metadata.addView(playerStatus!!, LinearLayout.LayoutParams(-2, -2))
-        playerQuality = txt("—", 11, LAVENDER, true)
-        playerQuality?.setPadding(dp(10), dp(5), dp(10), dp(5))
-        playerQuality?.background = shape(0xC5222B40.toInt(), 7)
-        metadata.addView(playerQuality!!, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(7) })
-        if (media.kind == Kind.LIVE) {
-            metadata.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            playerClock = txt("", 14, WHITE, true).apply { setPadding(dp(12), 0, 0, 0) }
-            metadata.addView(playerClock!!)
-        }
-        add(top, metadata, bottom = 5)
-        playerGuide = txt("", if (isTv) 15 else 12, WHITE).apply {
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            visibility = View.GONE
-        }
-        add(top, playerGuide!!, bottom = 3)
-        if (media.kind == Kind.LIVE) {
-            playerGuideProgress = watchBar().apply {
-                progressTintList = android.content.res.ColorStateList.valueOf(LAVENDER)
-                visibility = View.GONE
-            }
-            add(top, playerGuideProgress!!, -1, dp(5), 3)
-            playerGuideTime = txt("", 11, MUTED, true).apply { visibility = View.GONE }
-            add(top, playerGuideTime!!)
-        }
-        applyGuideText()
-        overlayTop = top
-        container.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-
-        val bottom = col()
-        bottom.background = playerGradient(false)
-        bottom.setPadding(dp(margin), dp(34), dp(margin), dp(if (isTv) 22 else 12))
-
-        if (media.kind == Kind.LIVE) {
-            val main = row()
-            weighted(main, playerButton("‹", "Önceki kanal") { zap(-1) })
-            val channels = playerButton("▦  Kanallar", "Kanal listesini aç", true) { showChannelPicker() }
-            primaryControl = channels
-            main.addView(channels, LinearLayout.LayoutParams(0, -2, 2f).apply { marginEnd = dp(6) })
-            weighted(main, playerButton("›", "Sonraki kanal") { zap(1) })
-            val lastButton = playerButton("↩ Son kanal",
-                "Son izlenen kanala dön; uzun basınca son kanallar açılır") { switchToLastChannel() }
-            lastButton.setOnLongClickListener {
-                showChannelPicker(LiveScope.RECENT)
-                true
-            }
-            weighted(main, lastButton, 0)
-            add(bottom, main, bottom = 8)
-        } else {
-            val time = txt("00:00", 12, MUTED)
-            time.gravity = Gravity.END
-            playerTime = time
-            add(bottom, time)
-            val seek = SeekBar(this)
-            seek.max = 1000
-            seek.progressTintList = android.content.res.ColorStateList.valueOf(LAVENDER)
-            seek.thumbTintList = android.content.res.ColorStateList.valueOf(WHITE)
-            seek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onStartTrackingTouch(bar: SeekBar) {
-                    cancelAutoNext()
-                    seekDragging = true
-                    handler.removeCallbacks(hideControlsTask)
-                }
-                override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
-                    if (!fromUser) return
-                    cancelAutoNext()
-                    val p = player ?: return
-                    if (p.duration > 0 && p.isCurrentMediaItemSeekable) {
-                        val target = (p.duration.toDouble() * progress / 1000.0).toLong()
-                        playerTime?.text = "${playbackTime(target)} / ${playbackTime(p.duration)}"
-                        // Kumandaya gelen degisiklikler dokunma baslangici olmadan gerceklesir.
-                        if (!seekDragging) p.seekTo(target)
-                    }
-                }
-                override fun onStopTrackingTouch(bar: SeekBar) {
-                    val p = player
-                    if (p != null && p.duration > 0 && p.isCurrentMediaItemSeekable) {
-                        p.seekTo((p.duration.toDouble() * bar.progress / 1000.0).toLong())
-                    }
-                    seekDragging = false
-                    scheduleHide()
-                }
-            })
-            playerSeek = seek
-            add(bottom, seek, bottom = 5)
-            val transport = row()
-            weighted(transport, playerButton("−10 sn", "10 saniye geri") {
-                player?.let {
-                    if (it.isCurrentMediaItemSeekable) it.seekTo((it.currentPosition - 10000L).coerceAtLeast(0L))
-                }
-            })
-            val playPause = playerButton("Ⅱ", "Oynat veya duraklat", true) { togglePlayback() }
-            playerPlayPause = playPause
-            primaryControl = playPause
-            weighted(transport, playPause)
-            weighted(transport, playerButton("+10 sn", "10 saniye ileri") {
-                player?.let {
-                    if (it.isCurrentMediaItemSeekable && it.duration > 0L)
-                        it.seekTo((it.currentPosition + 10000L).coerceAtMost(it.duration))
-                }
-            }, 0)
-            if (media.kind == Kind.EPISODE) {
-                val next = playerButton("Sonraki ▶", "Sonraki bölüm") { advanceEpisode() }
-                playerNextEpisode = next
-                next.visibility = View.GONE
-                weighted(transport, next, 0)
-            }
-            add(bottom, transport, bottom = 8)
-            if (media.kind == Kind.EPISODE) {
-                // Compact preview; outside the transport row so the other player controls stay unchanged.
-                val preview = row().apply {
-                    setPadding(dp(10), dp(6), dp(8), dp(6))
-                    background = shape(0xEE111F2E.toInt(), 12, LAVENDER)
-                    visibility = View.GONE
-                }
-                val info = txt("", if (isTv) 15 else 12, WHITE, true).apply {
-                    maxLines = 2
-                    ellipsize = android.text.TextUtils.TruncateAt.END
-                    setPadding(0, 0, dp(8), 0)
-                }
-                autoNextText = info
-                preview.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
-                val playNow = playerButton("Şimdi izle", "Sonraki bölümü şimdi izle", true) {
-                    advanceEpisode()
-                }
-                preview.addView(playNow, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) })
-                val cancel = playerButton("İptal", "Otomatik bölüm geçişini iptal et") {
-                    toast("Otomatik geçiş iptal edildi.")
-                }
-                autoNextCancelButton = cancel
-                preview.addView(cancel)
-                autoNextPanel = preview
-                add(bottom, preview, bottom = 8)
-            }
-        }
-
-        // Dört küçük ayar düğmesi ve ayrı ekran oranı seçimi.
-        val actions = row()
-        weighted(actions, playerButton("Ses", "Ses seçimi") { trackDialog(C.TRACK_TYPE_AUDIO) })
-        weighted(actions, playerButton("Altyazı", "Altyazı seçimi") { trackDialog(C.TRACK_TYPE_TEXT) })
-        weighted(actions, playerButton("↻", "Yayını yenile") { reloadPlayback() })
-        weighted(actions, playerButton("Motor", "Oynatma motoru seç") { motorDialog() })
-        if (media.kind == Kind.LIVE) {
-            weighted(actions, playerButton("EPG", "Yayın rehberi") {
-                playing?.let { showEpg(it) }
-            })
-        }
-        weighted(actions, playerButton("⛶", "Görüntü oranını değiştir") { changePictureMode() }, 0)
-        add(bottom, actions)
-        overlayBottom = bottom
-        container.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
-        if (media.kind == Kind.LIVE) {
-            numberOverlay = txt("", if (isTv) 22 else 18, WHITE, true).apply {
-                background = shape(0xEB111F2E.toInt(), 14, LAVENDER)
-                setPadding(dp(18), dp(12), dp(18), dp(12))
-                maxLines = 3; ellipsize = android.text.TextUtils.TruncateAt.END
-                maxWidth = dp(if (isTv) 360 else 260)
-                visibility = View.GONE
-                isFocusable = false; isClickable = false
-            }
-            container.addView(numberOverlay!!, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END)
-                .apply { marginEnd = dp(margin) })
-        }
-
-        setContentView(container)
-        immersive(true)
-        updatePlaybackLabels(media)
-        refreshNextEpisode()
-        val p = player
-        val currentError = p?.playerError
-        if (currentError != null && isDecoderFailure(currentError.errorCode)) {
-            playerStatus?.text = "${decoderErrorMessage(currentError.errorCode)} • Motor veya Yenile"
-        } else if (p != null && p.playbackState == Player.STATE_ENDED && media.kind == Kind.EPISODE) {
-            playerStatus?.text = "Bölüm tamamlandı"
-        } else if (p != null && p.playbackState == Player.STATE_READY) {
-            playerStatus?.text = if (media.kind == Kind.LIVE) "CANLI" else "Oynatılıyor"
-            if (media.kind == Kind.LIVE) playerStatus?.background = shape(0xFFC43251.toInt(), 7)
-        }
-        showControls()
-        handler.post(progressTask)
-    }
-
-    // Yayinin uzerinde acilan kanal paneli; Android'in gri secim penceresi kullanilmaz.
-    private fun showChannelPicker(preferredScope: LiveScope? = null) {
-        val current = playing ?: return
-        if (current.kind != Kind.LIVE || channelPanel != null || player == null) return
-        val frame = playerFrame ?: return
-        if (allLiveChannels(current).isEmpty()) { toast("Kanal listesi boş."); return }
-        val accountGeneration = generation
-        var selectedScope = preferredScope ?: zapScope
-        var baseItems: List<Media> = emptyList()
-        var visibleItems: List<Media> = emptyList()
-        var panelNumbers: Map<String, Int> = emptyMap()
-
-        clearChannelNumber()
-        hideControls()
-        val layer = FrameLayout(this)
-        layer.isClickable = true
-        layer.setBackgroundColor(0x53000000)
-        layer.setOnClickListener { closeChannelPanel() }
-
-        val portrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT && !isTv
-        val panel = col()
-        panel.isClickable = true
-        panel.background = shape(PANEL, 20)
-        panel.setPadding(dp(14), dp(12), dp(14), dp(10))
-
-        val screenWidth = resources.displayMetrics.widthPixels
-        val panelWidth = if (portrait) -1 else minOf(dp(if (isTv) 450 else 400),
-            (screenWidth * 0.53f).toInt().coerceAtLeast(dp(220)))
-        val params = FrameLayout.LayoutParams(panelWidth, -1, Gravity.END or Gravity.TOP)
-        params.setMargins(dp(if (portrait) 8 else 0), dp(8), dp(8), dp(8))
-        layer.addView(panel, params)
-
-        val head = row()
-        val headText = col()
-        add(headText, txt("Kanallar", if (isTv) 25 else 22, WHITE, true))
-        val count = txt("", 12, MUTED).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
-        add(headText, count)
-        head.addView(headText, LinearLayout.LayoutParams(0, -2, 1f))
-        head.addView(playerButton("×", "Kanal panelini kapat") { closeChannelPanel() })
-        add(panel, head, bottom = 8)
-
-        val filter = row()
-        val tabs = linkedMapOf<LiveScope, TextView>()
-        LiveScope.entries.forEachIndexed { index, scope ->
-            val tab = button(scope.shortLabel, scope == selectedScope) {}.apply {
-                textSize = if (isTv) 14f else 12f
-                minHeight = dp(if (isTv) 46 else 40)
-                setPadding(dp(2), dp(4), dp(2), dp(4))
-                maxLines = 1
-                ellipsize = android.text.TextUtils.TruncateAt.END
-                contentDescription = scope.label
-            }
-            tabs[scope] = tab
-            weighted(filter, tab, if (index == LiveScope.entries.lastIndex) 0 else 4)
-        }
-        add(panel, filter, bottom = 6)
-
-        val searchRow = row()
-        val search = EditText(this).apply {
-            hint = "Kanal adı veya numarası"
-            setSingleLine(true)
-            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
-            setTextColor(WHITE); setHintTextColor(MUTED); textSize = 13f
-            background = selector(PANEL2)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            minHeight = dp(40)
-        }
-        searchRow.addView(search, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-        searchRow.addView(button("×") { search.setText("") }.apply {
-            minWidth = dp(40); minHeight = dp(40)
-            setPadding(dp(5), dp(4), dp(5), dp(4))
-            contentDescription = "Kanal aramasını temizle"
-        })
-        add(panel, searchRow, bottom = 5)
-        val hint = txt(if (isTv) "OK tuşuna uzun bas: favori ekle/çıkar"
-            else "Kanala uzun bas: favori ekle/çıkar", 11, MUTED)
-        add(panel, hint, bottom = 6)
-
-        val list = ListView(this).apply {
-            divider = null; dividerHeight = dp(5)
-            isFocusable = true
-            setSelector(shape(0x354F4C9A, 12, LAVENDER))
-            setDrawSelectorOnTop(true)
-            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-        }
-        val itemsAdapter = object : BaseAdapter() {
-            override fun getCount(): Int = visibleItems.size
-            override fun getItem(position: Int): Media = visibleItems[position]
-            override fun getItemId(position: Int): Long = position.toLong()
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val item = getItem(position)
-                val active = item.id == playing?.id
-                val favorite = savedFavorites.containsKey(item.id)
-                val itemView = (convertView as? LinearLayout) ?: row().apply {
-                    setPadding(dp(8), dp(6), dp(8), dp(6))
-                    minimumHeight = dp(if (isTv) 62 else 56)
-                    val logo = ImageView(this@MainActivity).apply {
-                        scaleType = ImageView.ScaleType.FIT_CENTER
-                        background = shape(PANEL2, 9)
-                    }
-                    addView(logo, LinearLayout.LayoutParams(dp(54), dp(38)).apply { marginEnd = dp(8) })
-                    val details = col()
-                    add(details, txt("", 14, WHITE, true).apply {
-                        maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
-                    })
-                    add(details, txt("", 11, MUTED).apply {
-                        maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
-                    })
-                    addView(details, LinearLayout.LayoutParams(0, -2, 1f))
-                    addView(txt("", 13, LAVENDER, true), LinearLayout.LayoutParams(-2, -2)
-                        .apply { marginStart = dp(5) })
-                }
-                itemView.background = if (active) shape(PANEL2, 12, LAVENDER) else shape(PANEL, 12)
-                val logo = itemView.getChildAt(0) as ImageView
-                val details = itemView.getChildAt(1) as LinearLayout
-                val number = panelNumbers[item.id] ?: position + 1
-                (details.getChildAt(0) as TextView).text = "$number. ${item.title}"
-                (details.getChildAt(1) as TextView).text = item.category
-                (itemView.getChildAt(2) as TextView).apply {
-                    text = (if (favorite) "★" else "") + (if (active) " ●" else "")
-                    setTextColor(if (active) GREEN else LAVENDER)
-                }
-                itemView.contentDescription = listOf("Kanal $number", item.title, item.category,
-                    if (favorite) "Favori" else "", if (active) "Şu an izleniyor" else "")
-                    .filter { it.isNotBlank() }.joinToString(", ")
-                loadImage(logo, item.image)
-                return itemView
-            }
-        }
-        list.adapter = itemsAdapter
-        panel.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
-        val empty = txt("", 14, MUTED).apply {
-            gravity = Gravity.CENTER
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            visibility = View.GONE
-        }
-        panel.addView(empty, LinearLayout.LayoutParams(-1, 0, 1f))
-
-        fun refreshList(rebuild: Boolean = false, preferredId: String? = null,
-                        immediate: Boolean = false, focusList: Boolean = false) {
-            channelSearchJob?.cancel()
-            if (rebuild) {
-                val available = allLiveChannels(current)
-                val fresh = liveScopeItems(selectedScope, available, current.category)
-                baseItems = if (selectedScope == LiveScope.RECENT && zapScope == LiveScope.RECENT) {
-                    val byId = fresh.associateBy { it.id }
-                    val retained = zapChannels.mapNotNull { byId[it.id] }
-                    val ids = retained.mapTo(hashSetOf()) { it.id }
-                    retained + fresh.filter { it.id !in ids }
-                } else fresh
-                panelNumbers = baseItems.withIndex().associate { it.value.id to (it.index + 1) }
-            }
-            val term = search.text.toString().trim()
-            val snapshot = baseItems
-            val numbers = panelNumbers
-            val scope = selectedScope
-            val scopeLabel = if (scope == LiveScope.CATEGORY) current.category else scope.label
-            tabs.forEach { (key, tab) ->
-                tab.background = selector(if (key == scope) PURPLE else PANEL2, 9)
-                tab.isSelected = key == scope
-            }
-
-            fun present(result: List<Media>) {
-                if (channelPanel !== layer || generation != accountGeneration ||
-                    scope != selectedScope || search.text.toString().trim() != term) return
-                val previousPosition = list.selectedItemPosition
-                val wasFocused = list.hasFocus()
-                visibleItems = result
-                count.text = "${result.size} kanal • $scopeLabel"
-                itemsAdapter.notifyDataSetChanged()
-                list.isEnabled = true
-                if (result.isEmpty()) {
-                    if (wasFocused && isTv) tabs[scope]?.requestFocus()
-                    list.visibility = View.GONE
-                    empty.text = if (term.isNotBlank()) "Aramana uygun kanal yok."
-                    else when (scope) {
-                        LiveScope.FAVORITES -> "Favori canlı kanal yok. Tümü listesinden uzun basarak ekle."
-                        LiveScope.RECENT -> "Henüz kayıtlı son kanal yok."
-                        else -> "Bu listede kanal yok."
-                    }
-                    empty.visibility = View.VISIBLE
-                } else {
-                    empty.visibility = View.GONE
-                    list.visibility = View.VISIBLE
-                    val found = preferredId?.let { id -> result.indexOfFirst { it.id == id } } ?: -1
-                    if (preferredId != null || previousPosition < 0 || term.isNotBlank()) {
-                        val fallback = if (term.isNotBlank()) 0 else previousPosition.coerceIn(0, result.lastIndex)
-                        list.setSelection(if (found >= 0) found else fallback)
-                    }
-                    if (focusList && isTv) list.requestFocus()
-                }
-            }
-
-            if (term.isBlank()) {
-                present(snapshot)
-                return
-            }
-            count.text = "$scopeLabel • Aranıyor…"
-            list.isEnabled = false
-            channelSearchJob = lifecycleScope.launch {
-                try {
-                    if (!immediate) delay(160)
-                    val results = withContext(Dispatchers.Default) {
-                        val words = searchKey(term).split(' ').filter { it.isNotBlank() }
-                        val number = term.toIntOrNull()
-                        val found = ArrayList<Media>()
-                        snapshot.forEachIndexed { i, item ->
-                            if (i % 256 == 0) ensureActive()
-                            val normalized = searchKey(item.title + " " + item.category)
-                            if ((words.isNotEmpty() && words.all { normalized.contains(it) }) ||
-                                (number != null && numbers[item.id] == number)) found.add(item)
-                        }
-                        found
-                    }
-                    present(results)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    if (channelPanel === layer && generation == accountGeneration &&
-                        scope == selectedScope && search.text.toString().trim() == term) {
-                        present(emptyList())
-                        count.text = "Arama yapılamadı. Tekrar dene."
-                    }
-                }
-            }
-        }
-
-        tabs.forEach { (scope, tab) ->
-            tab.setOnClickListener {
-                selectedScope = scope
-                refreshList(rebuild = true, preferredId = current.id, immediate = true)
-            }
-        }
-        search.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refreshList() }
-            override fun afterTextChanged(s: Editable?) {}
-        })
-        search.setOnEditorActionListener { view, action, _ ->
-            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) {
-                val keyboard = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-                keyboard.hideSoftInputFromWindow(view.windowToken, 0)
-                refreshList(immediate = true, focusList = true)
-                true
-            } else false
-        }
-        list.setOnItemClickListener { _, _, position, _ ->
-            if (!list.isEnabled || generation != accountGeneration || channelPanel !== layer) return@setOnItemClickListener
-            val selected = visibleItems.getOrNull(position)?.let(::latestZapChannel)
-            if (selected == null) {
-                toast("Bu kanal artık listede bulunmuyor.")
-                refreshList(rebuild = true, preferredId = current.id)
-                return@setOnItemClickListener
-            }
-            // Search narrows the visible rows, not the numbering or zap queue.
-            val latest = allLiveChannels(current).associateBy { it.id }
-            zapScope = selectedScope
-            zapChannels = baseItems.mapNotNull { latest[it.id] }
-            closeChannelPanel()
-            switchLive(selected)
-            showControls()
-        }
-        list.setOnItemLongClickListener { _, _, position, _ ->
-            if (list.isEnabled && generation == accountGeneration && channelPanel === layer) {
-                visibleItems.getOrNull(position)?.let(::latestZapChannel)?.let { item ->
-                    toggleFavorite(item)
-                    refreshList(rebuild = true, preferredId = item.id, immediate = true)
-                }
-            }
-            true
-        }
-
-        channelPanel = layer
-        tapSurface?.isFocusable = false
-        tapSurface?.isClickable = false
-        frame.addView(layer, FrameLayout.LayoutParams(-1, -1))
-        refreshList(rebuild = true, preferredId = current.id, immediate = true)
-        if (isTv) {
-            if (visibleItems.isNotEmpty()) list.requestFocus() else tabs[selectedScope]?.requestFocus()
-        }
-    }
-
-    private fun closeChannelPanel(reveal: Boolean = true) {
-        channelSearchJob?.cancel()
-        channelSearchJob = null
-        val panel = channelPanel ?: return
-        val input = getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
-        input.hideSoftInputFromWindow(panel.windowToken, 0)
-        playerFrame?.removeView(panel)
-        channelPanel = null
-        tapSurface?.isFocusable = true
-        tapSurface?.isClickable = true
-        immersive(true)
-        if (reveal) showControls()
-    }
-
-    private fun trackDialog(type: Int) {
-        val exo = player ?: return
-        val selections = mutableListOf<Pair<androidx.media3.common.Tracks.Group, Int>>()
-        val labels = mutableListOf(if (type == C.TRACK_TYPE_TEXT) "Kapalı" else "Otomatik")
-        for (group in exo.currentTracks.groups) if (group.type == type) {
-            for (i in 0 until group.length) if (group.isTrackSupported(i)) {
-                val format = group.getTrackFormat(i)
-                val label = format.label ?: format.language ?: "Parça ${labels.size}"
-                labels.add((if (group.isTrackSelected(i)) "✓ " else "") + label)
-                selections.add(group to i)
-            }
-        }
-        if (selections.isEmpty()) { toast("Bu yayında seçilebilir parça bulunamadı."); return }
-        AlertDialog.Builder(this).setTitle(if (type == C.TRACK_TYPE_AUDIO) "Ses seçimi" else "Altyazı seçimi")
-            .setItems(labels.toTypedArray()) { _, index ->
-                val builder = exo.trackSelectionParameters.buildUpon().clearOverridesOfType(type)
-                if (index == 0) builder.setTrackTypeDisabled(type, type == C.TRACK_TYPE_TEXT)
-                else {
-                    val (group, track) = selections[index - 1]
-                    builder.setTrackTypeDisabled(type, false)
-                    builder.addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(track)))
-                }
-                exo.trackSelectionParameters = builder.build()
-            }.show()
-    }
-
-    private fun savePosition() {
-        val media = playing ?: return
-        val p = player ?: return
-        if (!positionPlayable || p.currentMediaItem?.mediaId != media.id ||
-            media.kind !in listOf(Kind.MOVIE, Kind.EPISODE)) return
-        lastPositionSave = SystemClock.elapsedRealtime()
-        val duration = p.duration.takeIf { it > 0 } ?: 0L
-        val entry = WatchEntry(media, p.currentPosition.coerceAtLeast(0L),
-            duration, System.currentTimeMillis())
-        val resumable = p.playbackState != Player.STATE_ENDED && entry.resumable()
-        prefs.edit().putLong("position:${media.id}", if (resumable) entry.position else 0L).apply()
-        if (resumable) {
-            val previous = watchEntries.values.filter { it.media.id != media.id }.take(79)
-            watchEntries.clear()
-            watchEntries[media.id] = entry
-            previous.forEach { watchEntries[it.media.id] = it }
-            saveWatchEntries()
-        } else if (watchEntries.remove(media.id) != null) saveWatchEntries()
-    }
-
-    private fun releasePlayer() {
-        decoderDialog?.setOnDismissListener(null)
-        decoderDialog?.dismiss()
-        decoderDialog = null
-        cancelDecoderRecovery()
-        cancelAutoNext(restoreFocus = false)
-        autoNextOfferedEpisode = null
-        autoNextPanel = null; autoNextText = null; autoNextCancelButton = null
-        savePosition(); flushRecent(); retryTask?.let(handler::removeCallbacks); retryTask = null
-        clearChannelNumber(); numberOverlay = null
-        playerGuideJob?.cancel(); playerGuideJob = null
-        guideMediaId = null; guidePrograms = emptyList(); guideCheckedAt = 0L
-        playerGuide = null; playerLogo = null; playerGuideTime = null; playerGuideProgress = null; playerClock = null
-        bufferingSince = 0L; stableSince = 0L
-        handler.removeCallbacks(hideControlsTask)
-        handler.removeCallbacks(progressTask)
-        closeChannelPanel(false)
-        playerFrame = null
-        tapSurface = null
-        overlayTop = null; overlayBottom = null; primaryControl = null
-        playerCategory = null; playerQuality = null; playerPlayPause = null; playerNextEpisode = null
-        playerSeek = null; playerTime = null; seekDragging = false
-        consumedRevealKey = -1
-        playerVideo?.player = null
-        val oldPlayer = player
-        player = null; oldPlayer?.release(); playerStatus = null
-        positionPlayable = false
-        playerVideo = null; playerTitle = null; playerFavorite = null
-        zapScope = LiveScope.ALL
-        zapChannels = emptyList()
-    }
-
-    private fun closePlayer() {
-        releasePlayer(); playing = null; controlsHidden = false; manualExoSession = false
-        if (!isTv) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        immersive(false); render()
-    }
-
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        if (::vault.isInitialized && vlcLaunchToken == null && !inPictureMode() && !inPipTransition) {
-            if (playing == null) render()
-            else if (newConfig.orientation != playerLayoutOrientation) {
-                playing?.let {
-                    closeChannelPanel(false)
-                    playerVideo?.player = null
-                    showPlayerUi(it)
-                }
-            }
-        }
+        if (::vault.isInitialized && vlcLaunchToken == null) render()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        vlcLaunchToken?.let { outState.putString("neo_active_vlc_token", it) }
+        outState.putLong("neo_catalog_generation", generation)
     }
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
         when {
-            numberEntry.isNotEmpty() -> { clearChannelNumber(); scheduleHide() }
-            channelPanel != null -> closeChannelPanel()
-            autoNextPending != null -> {
-                cancelAutoNext()
-                toast("Otomatik geçiş iptal edildi.")
-            }
-            playing != null && controlsHidden -> showControls()
-            playing != null -> closePlayer()
             page == Page.SETTINGS -> closeSettings()
             series != null -> closeSeries()
             page != Page.HOME -> go(Page.HOME)
@@ -5407,44 +3574,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        activityResumed = true
-    }
-
-    override fun onPause() {
-        activityResumed = false
-        cancelAutoNext(restoreFocus = false)
-        super.onPause()
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (!hasFocus) cancelAutoNext(restoreFocus = false)
-    }
-
     override fun onStop() {
-        cancelAutoNext(restoreFocus = false)
         if (isTv) {
             pairDialog?.dismiss()
             pairConfirmation?.dismiss()
         }
         foreground = false
-        clearChannelNumber(); flushRecent()
+        flushRecent()
         handler.removeCallbacks(dailyCatalogCheck)
-        bufferingSince = 0L; stableSince = 0L
-        savePosition()
-        handler.removeCallbacks(hideControlsTask)
-        handler.removeCallbacks(progressTask)
-        if (inPictureMode()) handler.post(progressTask)
-        if (!inPictureMode()) {
-            wasPlayingBeforeStop = resumeAfterMulti || player?.playWhenReady == true
-            cancelDecoderRecovery()
-            resumeAfterMulti = false
-            retryTask?.let(handler::removeCallbacks)
-            retryTask = null
-            player?.pause()
-        }
         super.onStop()
     }
 
@@ -5462,19 +3599,6 @@ class MainActivity : AppCompatActivity() {
         refreshDueCatalogs()
         handler.removeCallbacks(dailyCatalogCheck)
         handler.postDelayed(dailyCatalogCheck, 15L * 60L * 1000L)
-        if (wasPlayingBeforeStop) player?.let {
-            if (it.playerError != null || it.playbackState == Player.STATE_IDLE) {
-                if (playing?.kind == Kind.LIVE) it.seekToDefaultPosition()
-                it.prepare()
-            }
-            it.play()
-        }
-        wasPlayingBeforeStop = false
-        if (player != null && !inPictureMode()) {
-            handler.removeCallbacks(progressTask)
-            handler.post(progressTask)
-            scheduleHide()
-        }
     }
 
     override fun onDestroy() {
@@ -5493,7 +3617,6 @@ class MainActivity : AppCompatActivity() {
         movieInfoDialog?.dismiss()
         epgJob?.cancel()
         epgDialog?.dismiss()
-        releasePlayer()
         clearCatalogSession()
         images.shutdownNow()
         pendingImages.clear()
