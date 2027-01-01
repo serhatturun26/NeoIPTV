@@ -54,7 +54,7 @@ private val GREEN = Color.rgb(83,213,169)
 private enum class Page(val label: String, val glyph: String) {
     HOME("Ana sayfa", "⌂"), LIVE("Canlı TV", "▣"), MOVIES("Filmler", "▶"),
     SERIES("Diziler", "▤"), FAVORITES("Favoriler", "★"), CONTINUE("Devam et", "▷"), RECENT("Son izlenen", "◷"),
-    GUIDE("TV Rehberi", "▦"), PROFILES("Hesaplar", "▤"), SETTINGS("Ayarlar", "⚙")
+    GUIDE("EPG", "▦"), PROFILES("Hesaplar", "▤"), SETTINGS("Ayarlar", "⚙")
 }
 
 private enum class LiveScope(val label: String, val shortLabel: String) {
@@ -200,7 +200,7 @@ class MainActivity : AppCompatActivity() {
     private var recentDirty = false
     private val saveRecentTask = Runnable { flushRecent() }
     private var epgDialog: Dialog? = null
-    private var epgJob: Job? = null
+    private var pendingEpg = false
     private var isTv = false
     private lateinit var root: LinearLayout
     private lateinit var body: LinearLayout
@@ -615,7 +615,7 @@ class MainActivity : AppCompatActivity() {
                 if (firstUnfinished != null) resumeEntry(firstUnfinished) else go(Page.CONTINUE)
             },
             homeQuickCard(Page.FAVORITES, "Listem", "Favorilerim") { go(Page.FAVORITES) },
-            homeQuickCard(Page.GUIDE, "TV rehberi", "Program akışı") { go(Page.GUIDE) }
+            homeQuickCard(Page.GUIDE, "EPG", "Program akışı") { go(Page.GUIDE) }
         )
         // One compact row unless extreme width/font scaling calls for two.
         val columns = if (resources.configuration.screenWidthDp < 300 ||
@@ -1028,7 +1028,7 @@ class MainActivity : AppCompatActivity() {
             ).joinToString("  •  ")
             facts.visibility = if (facts.text.isBlank()) View.GONE else View.VISIBLE
             play.text = if (media.kind == Kind.SERIES) "▶ Bölümler" else "▶ İzle"
-            infoButton.text = if (media.kind == Kind.LIVE) "Rehber" else "Bilgi"
+            infoButton.text = if (media.kind == Kind.LIVE) "EPG" else "Bilgi"
             favorite.text = if (savedFavorites.containsKey(media.id)) "★" else "☆"
             favorite.contentDescription = if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle"
             picture.liveArtwork = media.kind == Kind.LIVE
@@ -1276,6 +1276,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun go(target: Page) {
+        pendingEpg = target == Page.GUIDE
+        if (target == Page.GUIDE) {
+            val available = visibleMedia(cache[Kind.LIVE].orEmpty())
+            val initial = lastLive() ?: available.firstOrNull()
+            if (initial != null) {
+                pendingEpg = false
+                showEpg(initial)
+                return
+            }
+        }
         if (target == Page.SETTINGS && page == Page.SETTINGS) return
         rememberBrowse()
         if (target == Page.SETTINGS) {
@@ -1654,7 +1664,10 @@ class MainActivity : AppCompatActivity() {
             header.addView(button("↻") { series?.let { fetchEpisodes(it, true) } }
                 .apply { contentDescription = "Dizi bölümlerini yenile" })
             header.addView(button("Geri") { closeSeries() })
-        } else if (pageKind() != null && source != null) header.addView(button("Yenile") { fetch(pageKind()!!, true) })
+        } else if (pageKind() != null && source != null) {
+            if (page == Page.LIVE) header.addView(button("EPG") { go(Page.GUIDE) })
+            header.addView(button("Yenile") { fetch(pageKind()!!, true) })
+        }
         add(body, header, bottom = 8)
         if (source == null) {
             add(body, txt("Önce bir yayın hesabı ekle.", 16, MUTED), bottom = 12)
@@ -1684,7 +1697,18 @@ class MainActivity : AppCompatActivity() {
                 add(body, txt("Son güncelleme: $date  •  24 saatte bir", 12, MUTED), bottom = 6)
             }
         }
-        if (page == Page.GUIDE) add(body, txt("Program listesini görmek için bir kanal seç.", 13, MUTED), bottom = 8)
+        if (page == Page.GUIDE) {
+            val initial = lastLive() ?: snapshot.first()
+            add(body, button("EPG aç", true) { showEpg(initial) }, bottom = 8)
+            if (pendingEpg) {
+                pendingEpg = false
+                body.post {
+                    if (page == Page.GUIDE && foreground && epgDialog?.isShowing != true &&
+                        source?.id == initial.id.substringBefore(':')) showEpg(initial)
+                }
+            }
+            return
+        }
         val filterRow = row()
         val search = EditText(this).apply {
             hint = if (series != null) "Bölüm ara…" else if (page == Page.MOVIES || page == Page.SERIES) "Ad, oyuncu, puan, yıl…" else "İçerik ara…"
@@ -2699,7 +2723,7 @@ class MainActivity : AppCompatActivity() {
         add(inner, button("Listem / Favoriler") { go(Page.FAVORITES) }, bottom = 8)
         add(inner, button("İzlemeye devam et") { go(Page.CONTINUE) }, bottom = 8)
         add(inner, button("Son izlenenler") { go(Page.RECENT) }, bottom = 8)
-        add(inner, button("TV Rehberi") { go(Page.GUIDE) }, bottom = 8)
+        add(inner, button("EPG") { go(Page.GUIDE) }, bottom = 8)
         add(inner, button("Ayarlar") { go(Page.SETTINGS) }, bottom = 8)
     }
 
@@ -3197,7 +3221,7 @@ class MainActivity : AppCompatActivity() {
     private fun mediaOptions(media: Media) {
         val options = mutableListOf(if (media.kind == Kind.SERIES) "Bölümleri aç" else "Oynat",
             if (savedFavorites.containsKey(media.id)) "Favoriden çıkar" else "Favorilere ekle")
-        if (media.kind == Kind.LIVE) options.add("Yayın rehberi")
+        if (media.kind == Kind.LIVE) options.add("EPG")
         if (media.kind != Kind.LIVE) options.add("İçerik bilgisi")
         if (watchEntries.containsKey(media.id)) options.add("Devam listesinden kaldır")
         if (media.kind == Kind.EPISODE) options.add(if (media.id in watchedEpisodes) "İzlendi işaretini kaldır" else "İzlendi olarak işaretle")
@@ -3205,7 +3229,7 @@ class MainActivity : AppCompatActivity() {
             when (options[index]) {
                 "Oynat", "Bölümleri aç" -> openMedia(media)
                 "Favoriden çıkar", "Favorilere ekle" -> toggleFavorite(media)
-                "Yayın rehberi" -> showEpg(media)
+                "EPG" -> showEpg(media)
                 "İçerik bilgisi" -> cinemaDetails(media)
                 "Devam listesinden kaldır" -> removeWatchEntry(media)
                 "İzlendi olarak işaretle" -> setEpisodeWatched(media, true)
@@ -3237,126 +3261,30 @@ class MainActivity : AppCompatActivity() {
         } else toast("Bu içerik için oynatma adresi bulunamadı.")
     }
 
-    private fun epgTime(program: EpgProgram): String {
-        val formatter = java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale("tr", "TR"))
-        val start = program.startMs?.let { formatter.format(java.util.Date(it)) } ?: program.startText
-        val end = program.endMs?.let { formatter.format(java.util.Date(it)) } ?: program.endText
-        return listOf(start, end).filter { it.isNotBlank() }.joinToString(" – ").ifBlank { "Saat bilgisi yok" }
-    }
-
     private fun showEpg(media: Media) {
         if (!canView(media)) { toast("Bu kategori kilitli."); return }
         val profile = source ?: return
-        if (!profile.xtream || media.streamId.isBlank()) {
-            toast("Bu kaynaktan EPG bilgisi alınamıyor.")
-            return
-        }
-        epgJob?.cancel()
+        if (media.kind != Kind.LIVE || !media.id.startsWith(profile.id + ":")) return
+        val initial = liveIndex[media.id] ?: media
+        val channels = allLiveChannels(initial)
         epgDialog?.dismiss()
-        val dialog = Dialog(this)
-        val card = col()
-        card.background = shape(0xFF12192B.toInt(), 20)
-        card.setPadding(dp(18), dp(14), dp(18), dp(16))
-        val header = row()
-        val titles = col()
-        add(titles, txt("Yayın rehberi", 12, LAVENDER, true), bottom = 4)
-        add(titles, txt(media.title, if (isTv) 23 else 21, WHITE, true).apply {
-            maxLines = 2
-            ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
-        header.addView(button("×") { dialog.dismiss() })
-        add(card, header, bottom = 12)
-        val list = col()
-        val scroll = ScrollView(this)
-        scroll.isFillViewport = true
-        scroll.addView(list)
-        card.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
-        add(list, txt("Programlar yükleniyor…", 15, MUTED), bottom = 8)
-        dialog.setContentView(card)
-        epgDialog = dialog
-        dialog.setOnDismissListener {
-            if (epgDialog === dialog) {
-                epgDialog = null
-                epgJob?.cancel()
-                epgJob = null
-            }
-        }
-        dialog.show()
-        dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-        val metrics = resources.displayMetrics
-        dialog.window?.setLayout(minOf(dp(if (isTv) 760 else 560), (metrics.widthPixels * 0.92f).toInt()),
-            (metrics.heightPixels * 0.87f).toInt())
-        epgJob = lifecycleScope.launch {
-            try {
-                val programs = withContext(Dispatchers.IO) { api.epg(profile, media) }
-                if (!dialog.isShowing || source?.id != profile.id) return@launch
-                guideCache[media.id] = SystemClock.elapsedRealtime() to programs
-                while (guideCache.size > 60) guideCache.remove(guideCache.keys.first())
-                list.removeAllViews()
-                if (programs.isEmpty()) {
-                    add(list, txt("Sağlayıcı bu kanal için program bilgisi sunmuyor.", 15, MUTED))
-                    return@launch
+        epgDialog = SatelliteEpg(this, channels, initial, settings.theme,
+            load = { item ->
+                val cached = guideCache[item.id]?.takeIf {
+                    SystemClock.elapsedRealtime() - it.first in 0L..120_000L
                 }
-                val now = System.currentTimeMillis()
-                val currentIndex = programs.indexOfFirst { it.isNow(now) }
-                val nextIndex = if (currentIndex >= 0) {
-                    (currentIndex + 1).takeIf { it < programs.size } ?: -1
-                } else programs.indexOfFirst { program -> (program.startMs ?: Long.MIN_VALUE) > now }
-                if (currentIndex < 0 && nextIndex < 0) {
-                    add(list, txt("Program saatleri sağlayıcıdan alınmıştır.", 12, MUTED), bottom = 8)
-                }
-                programs.forEachIndexed { index, program ->
-                    val active = index == currentIndex
-                    val item = col()
-                    item.background = if (active) shape(0xFF302A57.toInt(), 14, LAVENDER) else shape(PANEL, 14)
-                    item.setPadding(dp(13), dp(11), dp(13), dp(11))
-                    val tag = when (index) {
-                        currentIndex -> "● ŞİMDİ"
-                        nextIndex -> "SONRA"
-                        else -> ""
+                if (cached != null) cached.second else {
+                    val programs = withContext(Dispatchers.IO) { api.epg(profile, item) }
+                    if (source == profile) {
+                        guideCache[item.id] = SystemClock.elapsedRealtime() to programs
+                        while (guideCache.size > 60) guideCache.remove(guideCache.keys.first())
                     }
-                    if (tag.isNotBlank()) add(item, txt(tag, 11, if (active) GREEN else LAVENDER, true), bottom = 4)
-                    add(item, txt(epgTime(program), 12, MUTED), bottom = 4)
-                    add(item, txt(program.title, 17, WHITE, true), bottom = 4)
-                    val progress = program.progress(now)
-                    if (active && progress != null) {
-                        val progressBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal)
-                        progressBar.max = 100
-                        progressBar.progress = progress
-                        progressBar.progressTintList = android.content.res.ColorStateList.valueOf(LAVENDER)
-                        add(item, progressBar, -1, dp(8), 7)
-                        val remaining = program.endMs?.let { ((it - now).coerceAtLeast(0L) + 59999L) / 60000L }
-                        if (remaining != null) add(item, txt("Yaklaşık ${remaining} dk kaldı", 12, MUTED), bottom = 4)
-                    }
-                    if (program.description.isNotBlank()) {
-                        val description = txt(program.description.take(1500), 13, MUTED)
-                        description.maxLines = 5
-                        description.ellipsize = android.text.TextUtils.TruncateAt.END
-                        if (program.description.length > 100) {
-                            description.isClickable = true
-                            description.isFocusable = true
-                            description.setOnClickListener {
-                                description.maxLines = if (description.maxLines == 5) Int.MAX_VALUE else 5
-                            }
-                        }
-                        add(item, description)
-                    }
-                    add(list, item, bottom = 8)
+                    programs
                 }
-                if (currentIndex > 0) list.getChildAt(currentIndex)?.let { current ->
-                    scroll.post { scroll.smoothScrollTo(0, current.top) }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (dialog.isShowing) {
-                    list.removeAllViews()
-                    add(list, txt("Yayın rehberi yüklenemedi.", 15, MUTED), bottom = 10)
-                    add(list, button("Tekrar dene", true) { dialog.dismiss(); showEpg(media) })
-                }
-            }
-        }
+            },
+            tune = { item -> if (source == profile && canView(item)) openMedia(item) },
+            closed = { dialog -> if (epgDialog === dialog) epgDialog = null }
+        ).show()
     }
 
     private fun immersive(enabled: Boolean) {
@@ -3620,7 +3548,6 @@ class MainActivity : AppCompatActivity() {
         catalogSearchJob?.cancel()
         movieInfoJob?.cancel()
         movieInfoDialog?.dismiss()
-        epgJob?.cancel()
         epgDialog?.dismiss()
         clearCatalogSession()
         images.shutdownNow()
