@@ -3,6 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val universalAbi = providers.gradleProperty("neoUniversalAbi").orNull == "true"
+
 android {
     namespace = "com.neoiptv.player"
     compileSdk = 35
@@ -11,9 +13,14 @@ android {
         applicationId = "com.neoiptv.player"
         minSdk = 23
         targetSdk = 34
-        versionCode = 24
-        versionName = "5.1"
+        versionCode = 25
+        versionName = "5.2"
         manifestPlaceholders["neoLabel"] = "NEO IPTV"
+        // One APK for 32-bit/64-bit ARM phones and TV boxes, no unused x86 libraries.
+        // Optional universal build: gradle assembleDebug -PneoUniversalAbi=true
+        if (!universalAbi) {
+            ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
+        }
     }
     buildTypes {
         release { isMinifyEnabled = false }
@@ -35,9 +42,6 @@ dependencies {
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.media3:media3-exoplayer:1.5.1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
-    implementation("androidx.media3:media3-ui:1.5.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.videolan.android:libvlc-all:3.7.0")
 }
