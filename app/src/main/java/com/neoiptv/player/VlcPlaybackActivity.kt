@@ -21,6 +21,21 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.EditText
+import android.widget.ListView
+import android.widget.BaseAdapter
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.ArrayAdapter
+import android.widget.AdapterView
+import android.text.Editable
+import android.text.TextWatcher
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -36,25 +51,27 @@ import java.util.UUID
 internal object VlcPlaybackSession {
     const val EXTRA_TOKEN = "neo_vlc_token"
     data class Request(
-        val profileId: String,
+        val profile: Source,
         val generation: Long,
         val media: Media,
         val initialPosition: Long,
         val playlist: List<Media>,
+        val allChannels: List<Media>,
         val positions: Map<String, Long>,
         val favorites: Set<String>,
-        val forceSoftware: Boolean = false,
+        val recentChannelIds: List<String>,
         val token: String = UUID.randomUUID().toString()
     )
     data class Record(val media: Media, val position: Long, val duration: Long,
                       val completed: Boolean, val updated: Long)
-    data class Result(val request: Request, val media: Media, val position: Long,
+    data class Result(val request: Request, val media: Media,
                       val records: List<Record>, val favorites: Map<String, Boolean>,
-                      val returnToExo: Boolean)
+                      val favoriteMedia: List<Media>)
     private var active: Request? = null
     private var result: Result? = null
 
     fun begin(request: Request) { active = request; result = null }
+    fun hasSession(token: String): Boolean = active?.token == token || result?.request?.token == token
     fun request(token: String?): Request? = active?.takeIf { it.token == token }
     fun complete(value: Result) {
         if (active?.token == value.request.token) { result = value; active = null }
@@ -68,9 +85,8 @@ internal object VlcPlaybackSession {
 }
 
 /**
- * Independent playback engine for devices whose Android MediaCodec driver
- * cannot decode a stream. Uses unmodified VideoLAN LibVLC native libraries.
- * No protected-source fetching, transcoding service, or extra IPTV provider.
+ * NEO IPTV's only playback activity. Uses unmodified VideoLAN LibVLC
+ * native libraries and only the selected account's authorized stream URLs.
  */
 class VlcPlaybackActivity : AppCompatActivity() {
     private val settings by lazy { NeoSettings(this) }
@@ -123,6 +139,20 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private var pendingHardware = false
     private var aspectWide = false
     private var consumedKey = -1
+    private var resumed = false
+    private var retryCount = 0
+    private var retryTask: Runnable? = null
+    private var bufferingAt = 0L
+    private var stableSince = 0L
+    private var lastChannelId: String? = null
+    private var numberEntry = ""
+    private val numberTask = Runnable { commitChannelNumber() }
+    private var nextDialog: AlertDialog? = null
+    private var nextTask: Runnable? = null
+    private val catalog by lazy { Catalog() }
+    private var epgJob: Job? = null
+    private var episodeJob: Job? = null
+    private var episodeLookupDone = false
 
     private val hideTask = Runnable { hideControls() }
     private val tick = object : Runnable {
@@ -139,6 +169,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
                 }
                 updateProgress()
                 if (started && !completed && !failed) checkVideoOutput(p)
+                if (player === p) monitorConnection(p)
             }
             handler.postDelayed(this, 750L)
         }
@@ -153,7 +184,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
         playlist = value.playlist
         resumeAt = value.initialPosition.coerceAtLeast(0L)
         lastKnownPosition = resumeAt
-        pendingHardware = !value.forceSoftware && settings.vlcHardware
+        pendingHardware = settings.vlcHardware
+        lastChannelId = value.recentChannelIds.firstOrNull { it != current.id }
         outputTexture = settings.vlcOutput != NeoVlcOutput.SURFACE
         val manager = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
         isTv = manager.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
@@ -224,7 +256,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
             setPadding(m, dp(15), m, dp(30))
         }
         val header = row()
-        header.addView(button("‹", "Listeye dön") { finishPlayback(false) })
+        header.addView(button("‹", "Listeye dön") { finishPlayback() })
         val titles = col().apply { setPadding(dp(10), 0, dp(8), 0) }
         modeLabel = label("", 12, settings.theme.highlight, true).apply { maxLines = 1 }
         title = label("", if (isTv) 23 else 18, Color.WHITE, true).apply {
@@ -291,7 +323,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
         item(actions, button("Ses", "Ses parçası") { tracks(false) })
         item(actions, button("Altyazı", "Altyazı parçası") { tracks(true) })
         if (current.kind != Kind.LIVE) item(actions, button("Yenile", "Yayını yenile") { restartCurrent() })
-        item(actions, button("Motor", "Oynatma motoru ve decoder") { motorDialog() })
+        item(actions, button("Decoder", "Donanım veya yazılım çözme") { decoderDialog() })
+        if (current.kind == Kind.LIVE) item(actions, button("EPG", "Yayın rehberi") { showEpg() })
         item(actions, button("Görüntü", "Görüntü çıkışı ve oranı") { videoDialog() }, last = true)
         bottom.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
         frame.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
@@ -332,7 +365,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private fun scheduleHide() {
         handler.removeCallbacks(hideTask)
         if (foreground && !hidden && started && !failed && !completed && !videoWarning && !dragging &&
-            activeDialog?.isShowing != true && settings.controlSeconds > 0 &&
+            activeDialog?.isShowing != true && numberEntry.isEmpty() && settings.controlSeconds > 0 &&
             player?.isPlaying == true) handler.postDelayed(hideTask, settings.controlSeconds * 1000L)
     }
 
@@ -340,6 +373,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
         releaseEngine()
         if (!foreground || exiting) return
         failed = false; started = false; completed = false; dragging = false
+        bufferingAt = SystemClock.elapsedRealtime(); stableSince = 0L
         lastKnownPosition = if (current.kind == Kind.LIVE) 0L else position.coerceAtLeast(0L)
         lastKnownDuration = 0L
         voutCount = 0; videoCheckAt = 0L; checkedVideoTrack = false; videoWarning = false
@@ -397,7 +431,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
             player = p
             // Last argument is useTextureView, not hardware decoding.
             p.attachViews(layout, null, false, outputTexture)
-            aspectWide = false
+            aspectWide = settings.pictureMode != 0
             val source = VlcMedia(core, Uri.parse(current.url))
             try {
                 // false/false disables MediaCodec: LibVLC's own software modules.
@@ -409,10 +443,17 @@ class VlcPlaybackActivity : AppCompatActivity() {
                     if (player !== p || exiting || !foreground) return@runOnUiThread
                     when (event.type) {
                         VlcPlayer.Event.Opening -> status.text = "Bağlanıyor…"
-                        VlcPlayer.Event.Buffering -> if (!started && !failed) status.text = "LibVLC hazırlanıyor…"
+                        VlcPlayer.Event.Buffering -> {
+                            if (!started && !failed) status.text = "LibVLC hazırlanıyor…"
+                        }
                         VlcPlayer.Event.Playing -> {
                             val firstStart = !started
                             started = true; failed = false; completed = false
+                            bufferingAt = 0L; stableSince = SystemClock.elapsedRealtime()
+                            if (firstStart) runCatching {
+                                p.setAspectRatio(if (aspectWide) "16:9" else null)
+                                p.setScale(0f)
+                            }
                             status.text = if (current.kind == Kind.LIVE) "● CANLI" else "Oynatılıyor"
                             if (firstStart && voutCount <= 0) videoCheckAt = SystemClock.elapsedRealtime() + 9000L
                             seekDeadline = SystemClock.elapsedRealtime() + 15000L
@@ -438,21 +479,27 @@ class VlcPlaybackActivity : AppCompatActivity() {
                         VlcPlayer.Event.Paused -> {
                             status.text = "Duraklatıldı"; showControls(false); updateProgress()
                         }
-                        VlcPlayer.Event.EncounteredError -> fail("LibVLC yayını açamadı. Motor veya Yenile.")
+                        VlcPlayer.Event.EncounteredError -> handler.post {
+                            if (player === p && foreground && !exiting) scheduleRecovery("Yayın açılamadı")
+                        }
                         VlcPlayer.Event.EndReached -> {
                             if (current.kind != Kind.LIVE) {
                                 completed = started; snapshot()
                                 status.text = if (current.kind == Kind.EPISODE) "Bölüm tamamlandı" else "Yayın sona erdi"
-                            } else status.text = "Canlı yayın sona erdi • Yenile"
-                            showControls(); updateProgress()
+                                showControls(); updateProgress()
+                                offerNextEpisode()
+                            } else handler.post {
+                                if (player === p && foreground && !exiting) scheduleRecovery("Canlı yayın sona erdi")
+                            }
                         }
                         else -> Unit
                     }
+                    Unit
                 }
             }
             p.play()
         } catch (_: Exception) {
-            releaseEngine(); fail("LibVLC başlatılamadı. ExoPlayer'a dönebilirsin.")
+            releaseEngine(); fail("LibVLC başlatılamadı. Decoder veya Yenile.")
         } catch (_: LinkageError) {
             releaseEngine(); fail("Bu cihazın işlemci mimarisinde LibVLC açılamadı.")
         }
@@ -494,6 +541,96 @@ class VlcPlaybackActivity : AppCompatActivity() {
             status.text = "Ses var, görüntü çıkışı yok • Görüntü menüsünü dene"
             showControls()
         }
+    }
+
+    // Limit generic native errors to three foreground retries. No parallel
+    // player, no retry on a paused/finished stream, and no repeated retry loop.
+    private fun monitorConnection(p: VlcPlayer) {
+        if (!foreground || exiting || !shouldPlay || failed || completed || retryTask != null ||
+            activeDialog?.isShowing == true) return
+        val now = SystemClock.elapsedRealtime()
+        if (p.isPlaying) {
+            bufferingAt = 0L
+            if (stableSince == 0L) stableSince = now
+            else if (now - stableSince >= 30000L) retryCount = 0
+        } else {
+            stableSince = 0L
+            if (bufferingAt == 0L) bufferingAt = now
+            else if (now - bufferingAt >= settings.buffer.stallMs)
+                scheduleRecovery("Yayın uzun süredir yükleniyor")
+        }
+    }
+
+    private fun scheduleRecovery(reason: String) {
+        if (retryTask != null || exiting || completed) return
+        failed = true
+        snapshot()
+        val position = if (current.kind == Kind.LIVE) 0L else lastKnownPosition
+        if (!settings.autoReconnect || !foreground || !shouldPlay || retryCount >= 3) {
+            fail("$reason • Yenile ile tekrar dene.")
+            return
+        }
+        retryCount++
+        val attempt = retryCount
+        val mediaId = current.id
+        releaseEngine()
+        failed = true
+        status.text = "$reason • Yeniden bağlanıyor $attempt/3"
+        showControls(false)
+        val task = Runnable {
+            retryTask = null
+            if (!foreground || exiting || current.id != mediaId || !shouldPlay || completed) return@Runnable
+            startEngine(position)
+        }
+        retryTask = task
+        handler.postDelayed(task, attempt * 2500L)
+    }
+
+    private fun offerNextEpisode() {
+        if (!settings.autoNextEpisode || !foreground || !resumed || exiting || !completed ||
+            current.kind != Kind.EPISODE || activeDialog?.isShowing == true) return
+        val index = nextIndex(1) ?: return
+        val next = playlist[index]
+        val endedId = current.id
+        val deadline = SystemClock.elapsedRealtime() + settings.autoNextSeconds * 1000L
+        val dialog = AlertDialog.Builder(this).setTitle("Sonraki bölüm")
+            .setMessage(next.title)
+            .setPositiveButton("Hemen izle") { _, _ ->
+                if (foreground && resumed && current.id == endedId && completed) selectItem(next)
+            }.setNegativeButton("İptal", null).create()
+        nextDialog = dialog
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (nextDialog === dialog) {
+                nextTask?.let(handler::removeCallbacks); nextTask = null
+                nextDialog = null
+            }
+            if (activeDialog === dialog) activeDialog = null
+            scheduleHide()
+        }
+        dialog.show()
+        val update = object : Runnable {
+            override fun run() {
+                if (!foreground || !resumed || exiting || current.id != endedId ||
+                    !completed || nextDialog !== dialog || !dialog.isShowing ||
+                    !settings.autoNextEpisode) { dialog.dismiss(); return }
+                val seconds = ((deadline - SystemClock.elapsedRealtime() + 999L) / 1000L).coerceAtLeast(0L)
+                if (seconds == 0L) {
+                    dialog.dismiss()
+                    if (foreground && resumed && current.id == endedId && completed) selectItem(next)
+                } else {
+                    dialog.setMessage("${next.title}\n\n$seconds saniye sonra oynatılacak.")
+                    handler.postDelayed(this, 250L)
+                }
+            }
+        }
+        nextTask = update
+        handler.post(update)
+    }
+
+    private fun cancelNextEpisode() {
+        nextTask?.let(handler::removeCallbacks); nextTask = null
+        nextDialog?.dismiss(); nextDialog = null
     }
 
     private fun fail(message: String) {
@@ -545,14 +682,16 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private fun togglePause() {
         val p = player
         if (p == null || failed || completed) {
+            retryCount = 0
             startEngine(if (completed) 0L else lastKnownPosition); return
         }
-        if (p.isPlaying) { shouldPlay = false; p.pause() }
-        else { shouldPlay = true; p.play() }
+        if (p.isPlaying) { shouldPlay = false; bufferingAt = 0L; p.pause() }
+        else { shouldPlay = true; bufferingAt = SystemClock.elapsedRealtime(); p.play() }
         updateProgress(); scheduleHide()
     }
     private fun restartCurrent() {
         snapshot()
+        retryCount = 0
         startEngine(if (completed) 0L else lastKnownPosition)
     }
     private fun toggleFavorite() {
@@ -575,7 +714,9 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private fun selectItem(media: Media) {
         if (media.id == current.id || media.kind != current.kind) return
         snapshot()
+        if (current.kind == Kind.LIVE) lastChannelId = current.id
         current = media
+        retryCount = 0
         outputFallbackUsed = false
         outputTexture = settings.vlcOutput != NeoVlcOutput.SURFACE
         val old = records[media.id]
@@ -589,16 +730,199 @@ class VlcPlaybackActivity : AppCompatActivity() {
         handler.removeCallbacks(hideTask)
         val dialog = builder.create()
         activeDialog = dialog
-        dialog.setOnDismissListener { if (activeDialog === dialog) activeDialog = null; scheduleHide() }
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) {
+                activeDialog = null
+                epgJob?.cancel(); epgJob = null
+            }
+            scheduleHide()
+        }
         dialog.show()
     }
     private fun channelDialog() {
         if (current.kind != Kind.LIVE || playlist.isEmpty()) return
+        val session = request ?: return
+        val all = session.allChannels
+        val initial = playlist
+        val container = col().apply { setPadding(dp(16), dp(8), dp(16), dp(10)) }
+        val spinner = Spinner(this)
+        val scopeOptions = listOf("Mevcut liste", "Tüm kanallar", "Bu kategori", "Favoriler", "Son kanallar")
+        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, scopeOptions)
+        container.addView(spinner, LinearLayout.LayoutParams(-1, dp(48)))
+        val search = EditText(this).apply {
+            hint = "Kanal ara…"; setSingleLine(true); textSize = 16f
+        }
+        container.addView(search, LinearLayout.LayoutParams(-1, dp(48)))
+        val list = ListView(this).apply { dividerHeight = dp(2) }
+        val maxHeight = (resources.displayMetrics.heightPixels * 0.43f).toInt().coerceAtLeast(dp(100))
+        container.addView(list, LinearLayout.LayoutParams(-1, maxHeight))
+        var scope = initial
+        var filtered = initial
+        var displayedScope = 0
+        var scopeNumbers = scope.withIndex().associate { it.value.id to it.index }
+        val adapter = object : BaseAdapter() {
+            override fun getCount() = filtered.size
+            override fun getItem(position: Int) = filtered[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val media = getItem(position)
+                val index = scopeNumbers[media.id] ?: 0
+                return (convertView as? TextView ?: label("", if (isTv) 17 else 15).apply {
+                    minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(7), dp(10), dp(7))
+                    maxLines = 2
+                }).apply {
+                    text = "${if (media.id == current.id) "● " else ""}${index + 1}. ${media.title}"
+                    setTextColor(if (media.id == current.id) settings.theme.highlight else Color.WHITE)
+                }
+            }
+        }
+        list.adapter = adapter
+        fun updateScope() {
+            scope = when (displayedScope) {
+                1 -> all
+                2 -> all.filter { it.category == current.category }
+                3 -> all.filter { changedFavorites[it.id] ?: session.favorites.contains(it.id) }
+                4 -> {
+                    val byId = all.associateBy { it.id }
+                    (records.values.toList().asReversed().map { it.media.id } + session.recentChannelIds)
+                        .distinct().mapNotNull { byId[it] }
+                }
+                else -> initial
+            }
+            scopeNumbers = scope.withIndex().associate { it.value.id to it.index }
+            val query = search.text.toString().trim()
+            filtered = if (query.isBlank()) scope else scope.filter {
+                it.title.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true)
+            }
+            adapter.notifyDataSetChanged()
+            val index = filtered.indexOfFirst { it.id == current.id }
+            if (index >= 0 && query.isBlank()) list.setSelection(index)
+        }
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                displayedScope = position
+                updateScope()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateScope() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        list.setOnItemClickListener { _, _, position, _ ->
+            val target = filtered.getOrNull(position) ?: return@setOnItemClickListener
+            playlist = scope
+            activeDialog?.dismiss()
+            selectItem(target)
+        }
         openDialog(AlertDialog.Builder(this).setTitle("Kanallar")
-            .setSingleChoiceItems(playlist.map { it.title }.toTypedArray(),
-                playlist.indexOfFirst { it.id == current.id }) { d, index ->
-                d.dismiss(); selectItem(playlist[index])
-            }.setNegativeButton("Kapat", null))
+            .setView(container).setNegativeButton("Kapat", null))
+        updateScope()
+        if (isTv) list.requestFocus()
+    }
+
+    private fun clearChannelNumber() {
+        handler.removeCallbacks(numberTask)
+        numberEntry = ""
+    }
+    private fun enterChannelDigit(digit: Int) {
+        if (numberEntry.length >= 6) numberEntry = ""
+        numberEntry += digit.toString()
+        status.text = "Kanal: $numberEntry"
+        showControls(false)
+        handler.removeCallbacks(numberTask)
+        handler.postDelayed(numberTask, 1300L)
+    }
+    private fun commitChannelNumber() {
+        val number = numberEntry.toIntOrNull()
+        clearChannelNumber()
+        val target = number?.let { playlist.getOrNull(it - 1) }
+        if (target == null) {
+            toast("Bu numarada kanal bulunamadı.")
+            status.text = if (failed) "Yenile ile tekrar dene." else "● CANLI"
+        } else if (target.id == current.id) {
+            status.text = if (failed) "Yenile ile tekrar dene." else "● CANLI"
+        } else selectItem(target)
+        scheduleHide()
+    }
+    private fun lastChannel() {
+        val target = request?.allChannels?.firstOrNull { it.id == lastChannelId }
+            ?: return toast("Önceki kanal bulunamadı.")
+        if (playlist.none { it.id == target.id }) playlist = request?.allChannels.orEmpty()
+        selectItem(target)
+    }
+
+    // A resumed episode may not yet have a cached series list in MainActivity.
+    // Start the episode immediately and fetch its provider's list once in the
+    // background. Only explicitly numbered, unique episodes may enter the queue.
+    private fun loadEpisodeQueue() {
+        if (current.kind != Kind.EPISODE || playlist.size > 1 || !foreground ||
+            episodeLookupDone || episodeJob?.isActive == true) return
+        val session = request ?: return
+        val media = current
+        val link = media.episode ?: return
+        if (!session.profile.xtream || link.seriesStreamId.isBlank() ||
+            link.season == null || link.number == null) return
+        val series = Media("${session.profile.id}:SERIES:${link.seriesStreamId}", link.seriesTitle,
+            Kind.SERIES, image = media.image, streamId = link.seriesStreamId)
+        episodeJob = lifecycleScope.launch {
+            try {
+                val entries = withContext(Dispatchers.IO) { catalog.episodes(session.profile, series) }
+                if (!foreground || exiting || current.id != media.id) return@launch
+                val list = entries.filter {
+                    it.kind == Kind.EPISODE && it.id.startsWith("${session.profile.id}:") &&
+                        it.episode?.seriesStreamId == link.seriesStreamId &&
+                        it.url.toHttpUrlOrNull() != null
+                }
+                if (list.none { it.id == media.id } ||
+                    list.any { it.episode?.season == null || it.episode?.number == null } ||
+                    list.groupBy { it.episode?.season to it.episode?.number }.values.any { it.size > 1 }) return@launch
+                playlist = list.sortedWith(compareBy<Media> { it.episode?.season ?: Int.MAX_VALUE }
+                    .thenBy { it.episode?.number ?: Int.MAX_VALUE })
+                refreshLabels()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The currently playing content remains available.
+            } finally {
+                if (foreground && !exiting && current.id == media.id) episodeLookupDone = true
+            }
+        }
+    }
+
+    private fun showEpg() {
+        val session = request ?: return
+        val media = current
+        if (!session.profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank()) {
+            toast("Bu kaynaktan EPG bilgisi alınamıyor."); return
+        }
+        val content = label("Programlar yükleniyor…", 15).apply {
+            setPadding(dp(16), dp(10), dp(16), dp(16))
+        }
+        val scroll = ScrollView(this).apply { addView(content) }
+        openDialog(AlertDialog.Builder(this).setTitle("Yayın rehberi · ${media.title}")
+            .setView(scroll).setNegativeButton("Kapat", null))
+        val dialog = activeDialog ?: return
+        epgJob = lifecycleScope.launch {
+            try {
+                val programs = withContext(Dispatchers.IO) { catalog.epg(session.profile, media) }
+                if (activeDialog !== dialog || !dialog.isShowing || !foreground) return@launch
+                val formatter = java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale("tr", "TR"))
+                content.text = if (programs.isEmpty()) "Sağlayıcı program bilgisi sunmuyor."
+                else programs.joinToString("\n\n") { program ->
+                    val start = program.startMs?.let { formatter.format(java.util.Date(it)) } ?: program.startText
+                    val end = program.endMs?.let { formatter.format(java.util.Date(it)) } ?: program.endText
+                    (if (program.isNow()) "● ŞİMDİ  " else "") + "$start – $end\n" +
+                        program.title + (if (program.description.isNotBlank()) "\n" + program.description.take(500) else "")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (activeDialog === dialog && dialog.isShowing) content.text = "Yayın rehberi yüklenemedi."
+            }
+        }
     }
 
     private fun tracks(subtitle: Boolean) {
@@ -617,18 +941,13 @@ class VlcPlaybackActivity : AppCompatActivity() {
                 }
             }.setNegativeButton("Kapat", null))
     }
-    private fun motorDialog() {
-        openDialog(AlertDialog.Builder(this).setTitle("Oynatma motoru")
-            .setItems(arrayOf("LibVLC · Yazılım", "LibVLC · Donanım açık", "ExoPlayer'a dön")) { d, index ->
+    private fun decoderDialog() {
+        openDialog(AlertDialog.Builder(this).setTitle("LibVLC decoder")
+            .setSingleChoiceItems(arrayOf("Yazılım", "Donanım açık"), if (pendingHardware) 1 else 0) { d, index ->
                 d.dismiss()
-                when (index) {
-                    0, 1 -> {
-                        pendingHardware = index == 1
-                        settings.vlcHardware = pendingHardware
-                        restartCurrent()
-                    }
-                    else -> finishPlayback(true)
-                }
+                pendingHardware = index == 1
+                settings.vlcHardware = pendingHardware
+                restartCurrent()
             }.setNegativeButton("İptal", null))
     }
     private fun videoDialog() {
@@ -698,6 +1017,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private fun changeAspect() {
         val p = player ?: return
         aspectWide = !aspectWide
+        settings.pictureMode = if (aspectWide) 2 else 0
         p.setAspectRatio(if (aspectWide) "16:9" else null)
         p.setScale(0f)
         toast(if (aspectWide) "16:9" else "Orijinal oran")
@@ -723,6 +1043,9 @@ class VlcPlaybackActivity : AppCompatActivity() {
     }
 
     private fun releaseEngine() {
+        retryTask?.let(handler::removeCallbacks); retryTask = null
+        cancelNextEpisode()
+        clearChannelNumber()
         startGeneration++
         clearLayoutWait()
         videoCheckAt = 0L
@@ -740,16 +1063,16 @@ class VlcPlaybackActivity : AppCompatActivity() {
         video?.let { if (::videoHost.isInitialized) videoHost.removeView(it) }
         video = null
     }
-    private fun finishPlayback(returnToExo: Boolean) {
+    private fun finishPlayback() {
         if (exiting) return
         val session = request ?: run { finish(); return }
         snapshot()
         exiting = true
-        // Release native playback before the previous Activity can open ExoPlayer.
+        // Release native playback before returning to the browsing activity.
         releaseEngine()
         VlcPlaybackSession.complete(VlcPlaybackSession.Result(session, current,
-            if (completed || current.kind == Kind.LIVE) 0L else lastKnownPosition,
-            records.values.toList(), changedFavorites.toMap(), returnToExo))
+            records.values.toList(), changedFavorites.toMap(),
+            (playlist + current).filter { changedFavorites.containsKey(it.id) }))
         setResult(RESULT_OK); finish()
     }
 
@@ -761,15 +1084,28 @@ class VlcPlaybackActivity : AppCompatActivity() {
         foreground = true
         immersive()
         if (player == null && !completed) startEngine(resumeAt, shouldPlay)
+        loadEpisodeQueue()
         handler.removeCallbacks(tick); handler.post(tick)
+    }
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+    }
+    override fun onPause() {
+        resumed = false
+        cancelNextEpisode()
+        super.onPause()
     }
     override fun onStop() {
         foreground = false
+        epgJob?.cancel(); epgJob = null
+        episodeJob?.cancel(); episodeJob = null
+        activeDialog?.dismiss()
         handler.removeCallbacks(tick); handler.removeCallbacks(hideTask)
         if (!exiting && request != null) {
             snapshot()
             resumeAt = lastKnownPosition
-            shouldPlay = player?.isPlaying == true || (!started && !failed)
+            shouldPlay = shouldPlay && !completed
         }
         releaseEngine()
         super.onStop()
@@ -788,14 +1124,28 @@ class VlcPlaybackActivity : AppCompatActivity() {
 
     @Suppress("DEPRECATION")
     override fun onBackPressed() {
-        if (hidden) showControls() else finishPlayback(false)
+        if (request == null) { finish(); return }
+        if (numberEntry.isNotEmpty()) { clearChannelNumber(); status.text = "● CANLI"; scheduleHide() }
+        else if (hidden) showControls() else finishPlayback()
     }
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (!::current.isInitialized) return super.dispatchKeyEvent(event)
         val key = event.keyCode
         if (event.action == KeyEvent.ACTION_UP && consumedKey == key) { consumedKey = -1; return true }
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && activeDialog?.isShowing != true) {
+            val digit = when (key) {
+                in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> key - KeyEvent.KEYCODE_0
+                in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> key - KeyEvent.KEYCODE_NUMPAD_0
+                else -> -1
+            }
             when {
+                current.kind == Kind.LIVE && isTv && digit >= 0 -> enterChannelDigit(digit)
+                current.kind == Kind.LIVE && numberEntry.isNotEmpty() &&
+                    key in listOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER) -> commitChannelNumber()
+                current.kind == Kind.LIVE && key == KeyEvent.KEYCODE_LAST_CHANNEL -> lastChannel()
+                current.kind == Kind.LIVE && isTv && key == KeyEvent.KEYCODE_MENU -> channelDialog()
+                current.kind == Kind.LIVE && isTv && hidden && key == KeyEvent.KEYCODE_DPAD_UP -> changeItem(1)
+                current.kind == Kind.LIVE && isTv && hidden && key == KeyEvent.KEYCODE_DPAD_DOWN -> changeItem(-1)
                 key == KeyEvent.KEYCODE_CHANNEL_UP && current.kind == Kind.LIVE -> changeItem(1)
                 key == KeyEvent.KEYCODE_CHANNEL_DOWN && current.kind == Kind.LIVE -> changeItem(-1)
                 key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE && current.kind != Kind.LIVE -> togglePause()
