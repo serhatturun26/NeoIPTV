@@ -373,9 +373,9 @@ class VlcPlaybackActivity : AppCompatActivity() {
         addControl(actions, button(if (wide) "Ayarlar" else "⚙", "Oynatma ayarları") { playbackSettingsDialog() })
         if (wide) {
             addControl(actions, button("Yenile", "Yayını yenile") { restartCurrent() })
-            if (current.kind == Kind.LIVE)
-                addControl(actions, button("Rehber", "Yayın rehberi") { showEpg() })
         }
+        if (current.kind == Kind.LIVE)
+            addControl(actions, button("EPG", "Elektronik program rehberi") { showEpg() })
         controlSpacer(actions)
         if (current.kind == Kind.LIVE) {
             addControl(actions, button("‹", "Önceki kanal", round = true) { changeItem(-1) }, round = true)
@@ -1021,14 +1021,14 @@ class VlcPlaybackActivity : AppCompatActivity() {
             setPadding(dp(9), dp(6), dp(9), dp(7))
         }
         val guideHeading = row()
-        val guideChannel = label("Yayın rehberi", 12, settings.theme.highlight, true).apply {
+        val guideChannel = label("EPG", 12, settings.theme.highlight, true).apply {
             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
         }
         guideHeading.addView(guideChannel, LinearLayout.LayoutParams(0, -2, 1f))
         var previewMedia = current
         var panelDialog: AlertDialog? = null
         var previewKey: String? = null
-        val guideButton = panelButton("Rehber ›", "Seçili kanalın yayın rehberi") { showEpg(previewMedia) }
+        val guideButton = panelButton("EPG ›", "Elektronik program rehberi") { showEpg(previewMedia) }
         guideHeading.addView(guideButton, LinearLayout.LayoutParams(-2, dp(if (short) 29 else 34)))
         guide.addView(guideHeading)
         val nowText = label("Program bilgisi hazırlanıyor…", if (short) 11 else 13, Color.WHITE, true).apply {
@@ -1056,7 +1056,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
             guideChannel.text = "EPG · ${media.title}"
             guideProgress.visibility = View.GONE
             nextText.text = ""
-            if (!session.profile.xtream || media.streamId.isBlank()) {
+            if (if (session.profile.xtream) media.streamId.isBlank() else media.epgUrl.isBlank()) {
                 nowText.text = "Bu kaynak program bilgisi sunmuyor."
                 return
             }
@@ -1234,7 +1234,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
     // endpoint is used, even when the user quickly moves through channels.
     private suspend fun playerEpg(media: Media): List<EpgProgram> = epgMutex.withLock {
         val session = request ?: return@withLock emptyList<EpgProgram>()
-        if (!session.profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank())
+        if (media.kind != Kind.LIVE ||
+            (if (session.profile.xtream) media.streamId.isBlank() else media.epgUrl.isBlank()))
             return@withLock emptyList<EpgProgram>()
         val now = SystemClock.elapsedRealtime()
         playerEpgCache[media.id]?.takeIf { now - it.first in 0L..120000L }?.let { return@withLock it.second }
@@ -1316,90 +1317,24 @@ class VlcPlaybackActivity : AppCompatActivity() {
 
     private fun showEpg(media: Media = current) {
         val session = request ?: return
-        if (!session.profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank()) {
-            toast("Bu kaynaktan EPG bilgisi alınamıyor."); return
-        }
-        val w = resources.displayMetrics.widthPixels
-        val h = resources.displayMetrics.heightPixels
-        val panelWidth = (w * if (isTv || w >= dp(760)) .45f else .65f).toInt()
-            .coerceAtLeast(dp(290)).coerceAtMost((w - dp(20)).coerceAtLeast(1)).coerceAtMost(dp(500))
-        val panelHeight = (h - dp(20)).coerceAtLeast(1)
-        val panel = col().apply {
-            background = shape(0xF5111D2B.toInt(), radius = 16)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            minimumHeight = (panelHeight - dp(2)).coerceAtLeast(0)
-        }
-        val header = row()
-        val headings = col()
-        headings.addView(label("Yayın rehberi", 22, Color.WHITE, true))
-        headings.addView(label(media.title, 13, settings.theme.highlight, true).apply {
-            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
-        })
-        header.addView(headings, LinearLayout.LayoutParams(0, -2, 1f))
-        val close = label("×", 22, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER; isFocusable = true; isClickable = true
-            background = selector(round = true); contentDescription = "Rehberi kapat"
-            defaultFocusHighlightEnabledCompat()
-            setOnClickListener { activeDialog?.dismiss() }
-        }
-        header.addView(close, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(6) })
-        panel.addView(header)
-        val content = col()
-        content.addView(label("Programlar yükleniyor…", 14, 0xFFBDCADA.toInt()))
-        val scroll = ScrollView(this).apply {
-            isFocusable = true
-            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
-            isFillViewport = true
-            addView(content)
-        }
-        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(12) })
-        openDialog(AlertDialog.Builder(this).setView(panel))
-        val dialog = activeDialog ?: return
-        styleGuidePanel(dialog, panelWidth, panelHeight)
-        scroll.requestFocus()
-        epgJob = lifecycleScope.launch {
-            try {
-                val programs = playerEpg(media)
-                if (activeDialog !== dialog || !dialog.isShowing || !foreground) return@launch
-                content.removeAllViews()
-                if (programs.isEmpty()) {
-                    content.addView(label("Sağlayıcı program bilgisi sunmuyor.", 14, 0xFFBDCADA.toInt()))
-                } else {
-                    val moment = System.currentTimeMillis()
-                    programs.forEach { program ->
-                        val isNow = program.isNow(moment)
-                        val box = col().apply {
-                            background = shape(if (isNow) 0xFF21454B.toInt() else 0xFF1A293A.toInt(),
-                                if (isNow) settings.theme.highlight else null, 10)
-                            setPadding(dp(10), dp(8), dp(10), dp(8))
-                        }
-                        val start = epgClock(program)
-                        val end = epgTime(program.endMs, program.endText)
-                        val range = listOf(start, end).filter { it.isNotBlank() }.joinToString(" – ")
-                        box.addView(label((if (isNow) "● ŞİMDİ  " else "") + range.ifBlank { "Saat belirtilmemiş" },
-                            12, if (isNow) settings.theme.highlight else 0xFFB9CBDC.toInt(), true))
-                        box.addView(label(program.title, 16, Color.WHITE, true))
-                        if (program.description.isNotBlank()) box.addView(
-                            label(program.description.take(500), 12, 0xFFB9CBDC.toInt()))
-                        program.progress(moment)?.let { value ->
-                            box.addView(ProgressBar(this@VlcPlaybackActivity, null,
-                                android.R.attr.progressBarStyleHorizontal).apply {
-                                max = 100; progress = value
-                                progressTintList = android.content.res.ColorStateList.valueOf(settings.theme.highlight)
-                            }, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(6) })
-                        }
-                        content.addView(box, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
-                    }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (activeDialog === dialog && dialog.isShowing) {
-                    content.removeAllViews()
-                    content.addView(label("Yayın rehberi yüklenemedi.", 14, 0xFFBDCADA.toInt()))
-                }
+        if (media.kind != Kind.LIVE) return
+        val available = (session.allChannels + playlist + media).distinctBy { it.id }
+        val initial = available.firstOrNull { it.id == media.id } ?: media
+        epgJob?.cancel(); epgJob = null
+        activeDialog?.dismiss()
+        handler.removeCallbacks(hideTask)
+        activeDialog = SatelliteEpg(this, available, initial, settings.theme,
+            load = { item -> playerEpg(item) },
+            tune = { item ->
+                if (playlist.none { it.id == item.id }) playlist = available
+                selectItem(item)
+                showControls()
+            },
+            closed = { dialog ->
+                if (activeDialog === dialog) activeDialog = null
+                scheduleHide()
             }
-        }
+        ).show()
     }
 
     private fun tracks(subtitle: Boolean) {
@@ -1421,7 +1356,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private fun playbackSettingsDialog() {
         val options = mutableListOf("Görüntü oranı", "Görüntü uyumluluğu", "Donanım hızlandırma",
             "Görüntü parçası", "Görüntü bilgisi", "Yayını yenile", "Ses", "Altyazı")
-        if (current.kind == Kind.LIVE) options.add("TV rehberi")
+        if (current.kind == Kind.LIVE) options.add("EPG")
         openDialog(AlertDialog.Builder(this).setTitle("Oynatma ayarları")
             .setItems(options.toTypedArray()) { d, index ->
                 d.dismiss()
@@ -1652,6 +1587,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
                 current.kind == Kind.LIVE && numberEntry.isNotEmpty() &&
                     key in listOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER) -> commitChannelNumber()
                 current.kind == Kind.LIVE && key == KeyEvent.KEYCODE_LAST_CHANNEL -> lastChannel()
+                current.kind == Kind.LIVE && key == KeyEvent.KEYCODE_GUIDE -> showEpg()
                 current.kind == Kind.LIVE && isTv && key == KeyEvent.KEYCODE_MENU -> channelDialog()
                 current.kind == Kind.LIVE && isTv && hidden && key == KeyEvent.KEYCODE_DPAD_UP -> changeItem(1)
                 current.kind == Kind.LIVE && isTv && hidden && key == KeyEvent.KEYCODE_DPAD_DOWN -> changeItem(-1)
