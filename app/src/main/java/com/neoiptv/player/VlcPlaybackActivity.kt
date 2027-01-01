@@ -4,6 +4,7 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -19,6 +20,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
@@ -115,7 +117,10 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private lateinit var bottom: LinearLayout
     private lateinit var title: TextView
     private lateinit var status: TextView
-    private lateinit var modeLabel: TextView
+    private lateinit var contentDetail: TextView
+    private lateinit var artworkView: ImageView
+    private var artworkKey: String? = null
+    private var artworkJob: Job? = null
     private lateinit var favorite: TextView
     private lateinit var playButton: TextView
     private lateinit var timeLabel: TextView
@@ -254,32 +259,47 @@ class VlcPlaybackActivity : AppCompatActivity() {
         top = col().apply {
             background = fade(true)
             val m = dp(if (isTv) 23 else 12)
-            setPadding(m, dp(15), m, dp(30))
+            setPadding(m, dp(12), m, dp(12))
         }
         val header = row()
-        header.addView(button("‹", "Listeye dön") { finishPlayback() })
-        val titles = col().apply { setPadding(dp(10), 0, dp(8), 0) }
-        modeLabel = label("", 12, settings.theme.highlight, true).apply { maxLines = 1 }
-        title = label("", if (isTv) 23 else 18, Color.WHITE, true).apply {
-            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
-        }
-        titles.addView(modeLabel); titles.addView(title)
-        header.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(button("‹ Geri", "Listeye dön") { finishPlayback() })
+        header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
         favorite = button("☆", "Favoriler") { toggleFavorite() }
         header.addView(favorite)
         top.addView(header)
-        status = label("Bağlanıyor…", 12, Color.WHITE, true).apply {
-            setPadding(dp(10), dp(6), dp(10), dp(6)); background = shape(0xDD2B354B.toInt())
-            maxLines = 2
-        }
-        top.addView(status, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(7) })
         frame.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
+        // A compact content strip, entirely inside the bottom controls.
+        // Do not add any full-screen overlay over the working video surface.
         bottom = col().apply {
             background = fade(false)
             val m = dp(if (isTv) 23 else 12)
-            setPadding(m, dp(28), m, dp(14))
+            setPadding(m, dp(20), m, dp(12))
         }
+        val details = row()
+        artworkView = ImageView(this).apply {
+            scaleType = if (current.kind == Kind.LIVE) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
+            background = shape(0xCC182838.toInt())
+            clipToOutline = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            visibility = View.GONE
+        }
+        details.addView(artworkView, LinearLayout.LayoutParams(
+            dp(if (isTv) 50 else 40), dp(if (isTv) 66 else 52)
+        ).apply { marginEnd = dp(10) })
+        val titles = col()
+        title = label("", if (isTv) 21 else 17, Color.WHITE, true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        contentDetail = label("", 12, settings.theme.highlight, true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        status = label("Bağlanıyor…", 12, 0xFFD9E3EF.toInt()).apply { maxLines = 2 }
+        titles.addView(title)
+        titles.addView(contentDetail)
+        titles.addView(status)
+        details.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+        bottom.addView(details)
         timeLabel = label("", 12, 0xFFCFD7E5.toInt()).apply { gravity = Gravity.END }
         seek = SeekBar(this).apply {
             max = 1000; progressTintList = android.content.res.ColorStateList.valueOf(settings.theme.highlight)
@@ -324,9 +344,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
         item(actions, button("Ses", "Ses parçası") { tracks(false) })
         item(actions, button("Altyazı", "Altyazı parçası") { tracks(true) })
         if (current.kind != Kind.LIVE) item(actions, button("Yenile", "Yayını yenile") { restartCurrent() })
-        item(actions, button("Decoder", "Donanım veya yazılım çözme") { decoderDialog() })
-        if (current.kind == Kind.LIVE) item(actions, button("EPG", "Yayın rehberi") { showEpg() })
-        item(actions, button("Görüntü", "Görüntü çıkışı ve oranı") { videoDialog() }, last = true)
+        if (current.kind == Kind.LIVE) item(actions, button("Rehber", "Yayın rehberi") { showEpg() })
+        item(actions, button("Ayarlar", "Oynatma ayarları") { playbackSettingsDialog() }, last = true)
         bottom.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
         frame.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         setContentView(frame)
@@ -335,11 +354,52 @@ class VlcPlaybackActivity : AppCompatActivity() {
     }
 
     private fun refreshLabels() {
-        title.text = current.title
-        modeLabel.text = "LibVLC · " + (if (pendingHardware) "Donanım" else "Yazılım") +
-            " · " + outputLabel()
+        val episode = current.episode
+        title.text = if (current.kind == Kind.EPISODE && episode != null && episode.seriesTitle.isNotBlank())
+            episode.seriesTitle else current.title
+        val detail = when (current.kind) {
+            Kind.LIVE -> current.category.takeUnless { it == "Genel" || it == current.title }.orEmpty()
+            Kind.EPISODE -> episode?.label().orEmpty()
+            else -> listOfNotNull(
+                current.metadata?.year?.takeIf { it.isNotBlank() },
+                current.metadata?.genre?.takeIf { it.isNotBlank() }
+            ).joinToString(" • ")
+        }
+        contentDetail.text = detail
+        contentDetail.visibility = if (detail.isBlank()) View.GONE else View.VISIBLE
+        refreshArtwork()
         favorite.text = if (changedFavorites[current.id] ?: (request?.favorites?.contains(current.id) == true)) "★" else "☆"
         nextButton?.isEnabled = nextIndex(1) != null
+    }
+
+    // Optional provider artwork already in the catalogue artwork cache.
+    // No extra network request or dependency is needed during playback.
+    private fun refreshArtwork() {
+        val address = current.image.ifBlank { current.metadata?.poster.orEmpty() }
+        if (artworkKey == address) return
+        artworkKey = address
+        artworkJob?.cancel()
+        artworkView.setImageDrawable(null)
+        artworkView.visibility = View.GONE
+        if (address.isBlank()) return
+        artworkJob = lifecycleScope.launch {
+            val bitmap = withContext(Dispatchers.IO) {
+                val bytes = ArtworkStore.read(applicationContext, address) ?: return@withContext null
+                runCatching {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    if (bounds.outWidth !in 1..20000 || bounds.outHeight !in 1..20000) return@runCatching null
+                    var sample = 1
+                    while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 256) sample *= 2
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+                        BitmapFactory.Options().apply { inSampleSize = sample })
+                }.getOrNull()
+            }
+            if (bitmap != null && artworkKey == address && !exiting && !isDestroyed) {
+                artworkView.setImageBitmap(bitmap)
+                artworkView.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun immersive() {
@@ -390,7 +450,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
         pauseOnPlaying = !play
         shouldPlay = play
         refreshLabels()
-        status.text = "LibVLC bağlanıyor…"
+        status.text = "Bağlanıyor…"
         showControls(false)
         // Accept only the HTTP(S) stream selected in the active account.
         if (current.url.toHttpUrlOrNull() == null) { fail("Bu yayın adresi desteklenmiyor."); return }
@@ -403,7 +463,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
         }
         video = layout
         videoHost.addView(layout, FrameLayout.LayoutParams(-1, -1))
-        status.text = "${outputLabel()} hazırlanıyor…"
+        status.text = "Görüntü hazırlanıyor…"
         val begin = Runnable {
             if (generation != startGeneration || video !== layout || player != null ||
                 !foreground || exiting || failed || !layout.isAttachedToWindow ||
@@ -418,7 +478,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
         val timeout = Runnable {
             if (generation == startGeneration && video === layout && player == null && !exiting) {
                 clearLayoutWait()
-                fail("Görüntü yüzeyi hazırlanamadı • Görüntü veya Yenile")
+                fail("Görüntü hazırlanamadı • Ayarlar veya Yenile")
             }
         }
         layoutTimeout = timeout
@@ -458,7 +518,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
                     when (event.type) {
                         VlcPlayer.Event.Opening -> status.text = "Bağlanıyor…"
                         VlcPlayer.Event.Buffering -> {
-                            if (!started && !failed) status.text = "LibVLC hazırlanıyor…"
+                            if (!started && !failed) status.text = "Yayın hazırlanıyor…"
                         }
                         VlcPlayer.Event.Playing -> {
                             val firstStart = !started
@@ -515,9 +575,9 @@ class VlcPlaybackActivity : AppCompatActivity() {
             }
             p.play()
         } catch (_: Exception) {
-            releaseEngine(); fail("LibVLC başlatılamadı. Decoder veya Yenile.")
+            releaseEngine(); fail("Yayın başlatılamadı. Ayarlar veya Yenile ile tekrar dene.")
         } catch (_: LinkageError) {
-            releaseEngine(); fail("Bu cihazın işlemci mimarisinde LibVLC açılamadı.")
+            releaseEngine(); fail("Bu cihazda oynatma başlatılamadı.")
         }
     }
 
@@ -556,8 +616,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
     }
 
     private fun outputLabel() = if (outputTexture) {
-        if (settings.vlcTextureCompatibility) "TextureView Uyumlu" else "TextureView Standart"
-    } else "SurfaceView"
+        if (settings.vlcTextureCompatibility) "Mod 1 • Uyumlu" else "Mod 1 • Standart"
+    } else "Mod 2"
 
     // A created video output is not proof of visible frames. This watchdog can
     // detect a missing output; the manual output menu also covers black frames
@@ -586,11 +646,11 @@ class VlcPlaybackActivity : AppCompatActivity() {
             snapshot()
             val position = if (current.kind == Kind.LIVE) 0L else lastKnownPosition
             outputTexture = !outputTexture
-            toast("Görüntü çıkışı değiştiriliyor: ${outputLabel()}")
+            toast("Görüntü uyumluluğu ayarlanıyor…")
             startEngine(position)
         } else {
             videoWarning = true
-            status.text = "Ses var, görüntü çıkışı yok • Görüntü menüsünü dene"
+            status.text = "Görüntü alınamadı • Ayarlardan görüntü modunu değiştir"
             showControls()
         }
     }
@@ -993,9 +1053,25 @@ class VlcPlaybackActivity : AppCompatActivity() {
                 }
             }.setNegativeButton("Kapat", null))
     }
+    private fun playbackSettingsDialog() {
+        openDialog(AlertDialog.Builder(this).setTitle("Oynatma ayarları")
+            .setItems(arrayOf("Görüntü oranı", "Görüntü uyumluluğu", "Donanım hızlandırma",
+                "Görüntü parçası", "Görüntü bilgisi", "Yayını yenile")) { d, index ->
+                d.dismiss()
+                when (index) {
+                    0 -> changeAspect()
+                    1 -> videoDialog()
+                    2 -> decoderDialog()
+                    3 -> videoTracks()
+                    4 -> videoInfo()
+                    5 -> restartCurrent()
+                }
+            }.setNegativeButton("Kapat", null))
+    }
+
     private fun decoderDialog() {
-        openDialog(AlertDialog.Builder(this).setTitle("LibVLC decoder")
-            .setSingleChoiceItems(arrayOf("Yazılım", "Donanım açık"), if (pendingHardware) 1 else 0) { d, index ->
+        openDialog(AlertDialog.Builder(this).setTitle("Donanım hızlandırma")
+            .setSingleChoiceItems(arrayOf("Kapalı (uyumlu)", "Açık"), if (pendingHardware) 1 else 0) { d, index ->
                 d.dismiss()
                 pendingHardware = index == 1
                 settings.vlcHardware = pendingHardware
@@ -1005,16 +1081,16 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private fun videoDialog() {
         val selected = settings.vlcOutput
         openDialog(AlertDialog.Builder(this)
-            .setTitle("Görüntü • ${outputLabel()}")
+            .setTitle("Görüntü uyumluluğu • ${outputLabel()}")
             .setItems(arrayOf(
-                "Otomatik (TextureView öncelikli)" + (if (selected == NeoVlcOutput.AUTO) " ✓" else ""),
-                "TextureView (alternatif görüntü yolu)" + (if (selected == NeoVlcOutput.TEXTURE) " ✓" else ""),
-                "SurfaceView (klasik görüntü yolu)" + (if (selected == NeoVlcOutput.SURFACE) " ✓" else ""),
+                "Otomatik (önerilen)" + (if (selected == NeoVlcOutput.AUTO) " ✓" else ""),
+                "Görüntü modu 1" + (if (selected == NeoVlcOutput.TEXTURE) " ✓" else ""),
+                "Görüntü modu 2" + (if (selected == NeoVlcOutput.SURFACE) " ✓" else ""),
                 "Görüntü parçası seç",
                 "Görüntü oranı",
                 "Görüntü bilgisi",
                 "Görüntü yüzeyini yeniden başlat",
-                "TextureView katman uyumluluğu: " + (if (settings.vlcTextureCompatibility) "Açık" else "Kapalı")
+                "Mod 1 katman uyumluluğu: " + (if (settings.vlcTextureCompatibility) "Açık" else "Kapalı")
             )) { d, index ->
                 d.dismiss()
                 when (index) {
@@ -1065,14 +1141,12 @@ class VlcPlaybackActivity : AppCompatActivity() {
             p.getVideoTracks().orEmpty().count { it.id >= 0 }
         }.getOrDefault(0)
         val selected = if (p == null) -1 else runCatching { p.getVideoTrack() }.getOrDefault(-1)
-        val message = "Çıkış: ${outputLabel()}\n" +
-            "Decoder: ${if (pendingHardware) "Donanım açık" else "Yazılım"}\n" +
+        val message = "Görüntü modu: ${outputLabel()}\n" +
+            "Donanım hızlandırma: ${if (pendingHardware) "Açık" else "Kapalı"}\n" +
             "Görüntü parçası: $trackCount\n" +
             "Seçili parça: ${if (selected >= 0) selected.toString() else "Yok"}\n" +
-            "VLC görüntü çıkışı: $voutCount\n" +
-            "TextureView sayısı: ${video?.let { textureCount(it) } ?: 0}\n" +
-            "Katman uyumluluğu: ${if (settings.vlcTextureCompatibility) "Açık" else "Kapalı"}\n" +
-            "Donanım hızlandırmalı pencere: ${if (playerRoot.isHardwareAccelerated) "Evet" else "Hayır"}"
+            "Görüntü çıkışı: $voutCount\n" +
+            "Katman uyumluluğu: ${if (settings.vlcTextureCompatibility) "Açık" else "Kapalı"}"
         openDialog(AlertDialog.Builder(this).setTitle("Görüntü bilgisi")
             .setMessage(message).setPositiveButton("Kapat", null))
     }
@@ -1174,6 +1248,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
         super.onStop()
     }
     override fun onDestroy() {
+        artworkJob?.cancel()
+        artworkJob = null
         activeDialog?.setOnDismissListener(null)
         activeDialog?.dismiss(); activeDialog = null
         handler.removeCallbacksAndMessages(null)
