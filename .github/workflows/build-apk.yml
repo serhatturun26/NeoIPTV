@@ -1,4 +1,4 @@
-name: Build Neo IPTV 5.1 APK
+name: Build Neo IPTV 5.2 APK
 
 on:
   push:
@@ -54,8 +54,29 @@ jobs:
             sleep $((attempt * 25))
           done
           exit 1
+      - name: Verify single-engine ARM APK
+        run: |
+          python3 - <<'PYAPK'
+          from pathlib import Path
+          from zipfile import ZipFile
+          apk = Path("app/build/outputs/apk/debug/app-debug.apk")
+          with ZipFile(apk) as z:
+              native = [n for n in z.namelist() if n.startswith("lib/") and n.endswith(".so")]
+              abis = {n.split("/")[1] for n in native}
+              expected = {"arm64-v8a", "armeabi-v7a"}
+              if abis != expected:
+                  raise SystemExit(f"Unexpected native ABIs: {abis}; expected {expected}")
+              for abi in expected:
+                  if not any(n.startswith(f"lib/{abi}/") and "vlc" in n.lower() for n in native):
+                      raise SystemExit(f"LibVLC is missing for {abi}")
+              for entry in z.namelist():
+                  if entry.startswith("classes") and entry.endswith(".dex"):
+                      if b"Landroidx/media3/exoplayer/" in z.read(entry):
+                          raise SystemExit("Unexpected ExoPlayer code in APK")
+          print(f"NEO IPTV 5.2 APK size: {apk.stat().st_size / 1024**2:.2f} MiB")
+          PYAPK
       - uses: actions/upload-artifact@v4
         with:
-          name: Neo-IPTV-5.1-APK
+          name: Neo-IPTV-5.2-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
