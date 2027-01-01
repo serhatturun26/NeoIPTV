@@ -48,6 +48,12 @@ enum class NeoEngine(val label: String, val shortLabel: String) {
     VLC("LibVLC", "LibVLC")
 }
 
+enum class NeoVlcOutput(val label: String) {
+    AUTO("Otomatik (TextureView öncelikli)"),
+    TEXTURE("TextureView"),
+    SURFACE("SurfaceView")
+}
+
 class NeoSettings(context: Context) {
     private val prefs = context.getSharedPreferences("neo_31_settings", Context.MODE_PRIVATE)
 
@@ -65,6 +71,11 @@ class NeoSettings(context: Context) {
         get() = NeoEngine.values().firstOrNull { it.name == prefs.getString("playback_engine", "") }
             ?: NeoEngine.AUTO
         set(value) { prefs.edit().putString("playback_engine", value.name).apply() }
+
+    var vlcOutput: NeoVlcOutput
+        get() = NeoVlcOutput.values().firstOrNull { it.name == prefs.getString("vlc_video_output", "") }
+            ?: NeoVlcOutput.AUTO
+        set(value) { prefs.edit().putString("vlc_video_output", value.name).apply() }
 
     var vlcHardware: Boolean
         get() = prefs.getBoolean("vlc_hardware", false)
