@@ -65,6 +65,12 @@ private enum class LiveScope(val label: String, val shortLabel: String) {
 }
 
 class MainActivity : AppCompatActivity() {
+    // Read the installed package version, so later player-only updates
+    // do not require replacing this very large browsing file.
+    private val appVersion: String by lazy {
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }
+            .getOrNull().orEmpty().ifBlank { "5.3" }
+    }
     private val api = Catalog()
     private var pairDialog: AlertDialog? = null
     private var pairConfirmation: AlertDialog? = null
@@ -2050,7 +2056,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 ArtworkStore.read(applicationContext, address)?.let { decoded = decode(it) }
                 if (decoded == null) {
-                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/5.2").build())
+                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/$appVersion").build())
                         .execute().use { response ->
                             val body = response.body ?: return@use
                             if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -2389,7 +2395,7 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this).setTitle("LibVLC lisansı").setMessage(notice)
                 .setPositiveButton("Kapat", null).show()
         }
-        add(inner, txt("NEO IPTV 5.2", 14, MUTED, true))
+        add(inner, txt("NEO IPTV $appVersion", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
