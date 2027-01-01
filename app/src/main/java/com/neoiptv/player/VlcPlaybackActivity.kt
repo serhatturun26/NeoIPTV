@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Bundle
@@ -19,6 +20,8 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -27,9 +30,8 @@ import android.widget.TextView
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.BaseAdapter
+import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Spinner
-import android.widget.ArrayAdapter
 import android.widget.AdapterView
 import android.text.Editable
 import android.text.TextWatcher
@@ -37,6 +39,9 @@ import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import android.widget.Toast
@@ -158,6 +163,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private var nextTask: Runnable? = null
     private val catalog by lazy { Catalog() }
     private var epgJob: Job? = null
+    private val epgMutex = Mutex()
+    private val playerEpgCache = linkedMapOf<String, Pair<Long, List<EpgProgram>>>()
     private var episodeJob: Job? = null
     private var episodeLookupDone = false
 
@@ -888,6 +895,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
     }
 
     private fun openDialog(builder: AlertDialog.Builder) {
+        epgJob?.cancel(); epgJob = null
         activeDialog?.dismiss()
         handler.removeCallbacks(hideTask)
         val dialog = builder.create()
@@ -901,88 +909,340 @@ class VlcPlaybackActivity : AppCompatActivity() {
         }
         dialog.show()
     }
+    // Channel panel uses the same authorized lists and numbering as channel zapping.
+    // It opens as a non-dimming, left-aligned dialog instead of a full-screen view.
     private fun channelDialog() {
         if (current.kind != Kind.LIVE || playlist.isEmpty()) return
         val session = request ?: return
         val all = session.allChannels
         val initial = playlist
-        val container = col().apply { setPadding(dp(16), dp(8), dp(16), dp(10)) }
-        val spinner = Spinner(this)
-        val scopeOptions = listOf("Mevcut liste", "Tüm kanallar", "Bu kategori", "Favoriler", "Son kanallar")
-        spinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, scopeOptions)
-        container.addView(spinner, LinearLayout.LayoutParams(-1, dp(48)))
-        val search = EditText(this).apply {
-            hint = "Kanal ara…"; setSingleLine(true); textSize = 16f
+        val allById = all.associateBy { it.id }
+        val width = resources.displayMetrics.widthPixels
+        val height = resources.displayMetrics.heightPixels
+        val wide = isTv || width >= dp(760)
+        val short = height < dp(430)
+        val panelWidth = (width * if (wide) .42f else .60f).toInt()
+            .coerceAtLeast(dp(290)).coerceAtMost((width - dp(20)).coerceAtLeast(1)).coerceAtMost(dp(470))
+        val panelHeight = (height - dp(20)).coerceAtLeast(1)
+        val container = col().apply {
+            background = shape(0xF5111D2B.toInt(), radius = 16)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minimumHeight = (panelHeight - dp(2)).coerceAtLeast(0)
         }
-        container.addView(search, LinearLayout.LayoutParams(-1, dp(48)))
-        val list = ListView(this).apply { dividerHeight = dp(2) }
-        val maxHeight = (resources.displayMetrics.heightPixels * 0.43f).toInt().coerceAtLeast(dp(100))
-        container.addView(list, LinearLayout.LayoutParams(-1, maxHeight))
-        var scope = initial
-        var filtered = initial
+
+        fun panelButton(text: String, description: String, action: () -> Unit) =
+            label(text, if (short) 12 else 13, Color.WHITE, true).apply {
+                gravity = Gravity.CENTER
+                isFocusable = true; isClickable = true
+                minHeight = dp(if (short) 32 else 38)
+                setPadding(dp(5), dp(4), dp(5), dp(4))
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                defaultFocusHighlightEnabledCompat()
+                contentDescription = description
+                background = StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_focused), shape(0xFF23485A.toInt(), Color.WHITE, 9))
+                    addState(intArrayOf(android.R.attr.state_pressed), shape(settings.theme.accent, Color.WHITE, 9))
+                    addState(intArrayOf(android.R.attr.state_selected), shape(0xFF244F59.toInt(), settings.theme.highlight, 9))
+                    addState(intArrayOf(), shape(0xFF223244.toInt(), radius = 9))
+                }
+                setOnClickListener { action() }
+            }
+
+        val heading = row()
+        val headingText = label("Kanallar", if (short) 18 else 22, Color.WHITE, true)
+        heading.addView(headingText, LinearLayout.LayoutParams(0, -2, 1f))
+        val countLabel = label("", 11, 0xFFB8C9DB.toInt(), true).apply {
+            setPadding(dp(4), 0, dp(9), 0)
+        }
+        heading.addView(countLabel)
+        heading.addView(panelButton("×", "Kanal panelini kapat") { activeDialog?.dismiss() },
+            LinearLayout.LayoutParams(dp(38), dp(if (short) 32 else 38)))
+        container.addView(heading, LinearLayout.LayoutParams(-1, -2))
+
+        // All existing scopes stay available; short tabs also fit phone landscape.
+        val scopeOptions = listOf(
+            "Liste" to "Mevcut liste", "Tümü" to "Tüm kanallar",
+            "Grup" to "Bu kategori", "★" to "Favoriler", "Son" to "Son kanallar"
+        )
+        val scopeRow = row()
+        val chips = mutableListOf<TextView>()
         var displayedScope = 0
+        var scope: List<Media> = initial
+        var filtered: List<Media> = initial
         var scopeNumbers = scope.withIndex().associate { it.value.id to it.index }
+        var changeScope: (Int) -> Unit = {}
+        scopeOptions.forEachIndexed { index, item ->
+            val chip = panelButton(item.first, item.second) { changeScope(index) }
+            chips.add(chip)
+            scopeRow.addView(chip, LinearLayout.LayoutParams(0, dp(if (short) 32 else 38), 1f).apply {
+                if (index != scopeOptions.lastIndex) marginEnd = dp(4)
+            })
+        }
+        container.addView(scopeRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+
+        val search = EditText(this).apply {
+            hint = "Kanal adı veya numarası"
+            setSingleLine(true); textSize = if (short) 13f else 15f
+            setTextColor(Color.WHITE); setHintTextColor(0xFFB2C4D4.toInt())
+            inputType = android.text.InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(dp(10), 0, dp(10), 0)
+            background = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused), shape(0xFF203243.toInt(), settings.theme.highlight, 9))
+                addState(intArrayOf(), shape(0xFF192A3B.toInt(), 0xFF33475B.toInt(), 9))
+            }
+            defaultFocusHighlightEnabledCompat()
+        }
+        container.addView(search, LinearLayout.LayoutParams(-1, dp(if (short) 34 else 42)).apply { topMargin = dp(7) })
+
+        val list = ListView(this).apply {
+            divider = ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(3)
+            // A border selector remains visible even if a TV firmware
+            // does not propagate ListView selection state to its row.
+            setSelector(shape(Color.TRANSPARENT, settings.theme.highlight, 10))
+            setDrawSelectorOnTop(true)
+            isFocusable = true
+            defaultFocusHighlightEnabledCompat()
+        }
+        val empty = label("Kanal bulunamadı.", 14, 0xFFB8C9DB.toInt()).apply {
+            gravity = Gravity.CENTER; visibility = View.GONE
+        }
+        val listArea = FrameLayout(this).apply {
+            addView(list, FrameLayout.LayoutParams(-1, -1))
+            addView(empty, FrameLayout.LayoutParams(-1, -1))
+        }
+        container.addView(listArea, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(8) })
+
+        // Only one small guide preview is fetched for the highlighted channel;
+        // the video keeps playing and the full guide is optional.
+        val guide = col().apply {
+            background = shape(0xFF192B3C.toInt(), radius = 10)
+            setPadding(dp(9), dp(6), dp(9), dp(7))
+        }
+        val guideHeading = row()
+        val guideChannel = label("Yayın rehberi", 12, settings.theme.highlight, true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        guideHeading.addView(guideChannel, LinearLayout.LayoutParams(0, -2, 1f))
+        var previewMedia = current
+        var panelDialog: AlertDialog? = null
+        var previewKey: String? = null
+        val guideButton = panelButton("Rehber ›", "Seçili kanalın yayın rehberi") { showEpg(previewMedia) }
+        guideHeading.addView(guideButton, LinearLayout.LayoutParams(-2, dp(if (short) 29 else 34)))
+        guide.addView(guideHeading)
+        val nowText = label("Program bilgisi hazırlanıyor…", if (short) 11 else 13, Color.WHITE, true).apply {
+            maxLines = if (short) 1 else 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val nextText = label("", if (short) 11 else 12, 0xFFB8C9DB.toInt()).apply {
+            maxLines = if (short) 1 else 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        }
+        val guideProgress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = android.content.res.ColorStateList.valueOf(settings.theme.highlight)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFF33475B.toInt())
+            visibility = View.GONE
+        }
+        guide.addView(nowText)
+        guide.addView(guideProgress, LinearLayout.LayoutParams(-1, dp(3)).apply { topMargin = dp(4); bottomMargin = dp(3) })
+        guide.addView(nextText)
+        container.addView(guide, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+
+        fun preview(media: Media) {
+            previewMedia = media
+            if (previewKey == media.id) return
+            previewKey = media.id
+            epgJob?.cancel()
+            guideChannel.text = "EPG · ${media.title}"
+            guideProgress.visibility = View.GONE
+            nextText.text = ""
+            if (!session.profile.xtream || media.streamId.isBlank()) {
+                nowText.text = "Bu kaynak program bilgisi sunmuyor."
+                return
+            }
+            val owner = panelDialog ?: return
+            nowText.text = "Program bilgisi hazırlanıyor…"
+            epgJob = lifecycleScope.launch {
+                try {
+                    // Do not request EPG for every row traversed by the remote.
+                    delay(600L)
+                    val programs = playerEpg(media)
+                    if (activeDialog !== owner || !owner.isShowing || previewKey != media.id || !foreground) return@launch
+                    val moment = System.currentTimeMillis()
+                    val playingIndex = programs.indexOfFirst { it.isNow(moment) }
+                    val playing = programs.getOrNull(playingIndex)
+                    val next = if (playingIndex >= 0) programs.getOrNull(playingIndex + 1)
+                        else programs.firstOrNull { (it.startMs ?: Long.MIN_VALUE) > moment }
+                    nowText.text = if (playing != null) "Şimdi · ${epgClock(playing)} ${playing.title}"
+                        else if (programs.isEmpty()) "Sağlayıcı EPG bilgisi sunmuyor."
+                        else "Şu anki program bilgisi yok."
+                    nextText.text = if (next != null) "Sonra · ${epgClock(next)} ${next.title}" else ""
+                    val progress = playing?.progress(moment)
+                    if (progress != null) {
+                        guideProgress.progress = progress
+                        guideProgress.visibility = View.VISIBLE
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (activeDialog === owner && owner.isShowing && previewKey == media.id)
+                        nowText.text = "Program bilgisi alınamadı."
+                }
+            }
+        }
+
         val adapter = object : BaseAdapter() {
             override fun getCount() = filtered.size
             override fun getItem(position: Int) = filtered[position]
             override fun getItemId(position: Int) = position.toLong()
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val media = getItem(position)
-                val index = scopeNumbers[media.id] ?: 0
-                return (convertView as? TextView ?: label("", if (isTv) 17 else 15).apply {
-                    minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(10), dp(7), dp(10), dp(7))
-                    maxLines = 2
-                }).apply {
-                    text = "${if (media.id == current.id) "● " else ""}${index + 1}. ${media.title}"
-                    setTextColor(if (media.id == current.id) settings.theme.highlight else Color.WHITE)
+                val playing = media.id == current.id
+                val index = (scopeNumbers[media.id] ?: 0) + 1
+                val line = (convertView as? LinearLayout) ?: row().apply {
+                    layoutParams = android.widget.AbsListView.LayoutParams(-1, dp(if (short) 44 else 54))
+                    setPadding(dp(6), dp(4), dp(6), dp(4))
+                    addView(label("", 12, 0xFFCAD8E6.toInt(), true).apply {
+                        gravity = Gravity.CENTER; background = shape(0xFF26384A.toInt(), radius = 8)
+                    }, LinearLayout.LayoutParams(dp(39), dp(if (short) 29 else 34)).apply { marginEnd = dp(9) })
+                    val words = col()
+                    words.addView(label("", if (short) 13 else 15, Color.WHITE, true).apply {
+                        maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    words.addView(label("", 10, 0xFFB1C1D3.toInt()).apply {
+                        maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+                    })
+                    addView(words, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(label("", 12, settings.theme.highlight, true).apply { gravity = Gravity.END; maxLines = 1 },
+                        LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
                 }
+                (line.getChildAt(0) as TextView).text = index.toString()
+                val words = line.getChildAt(1) as LinearLayout
+                (words.getChildAt(0) as TextView).text = media.title
+                (words.getChildAt(1) as TextView).text = media.category
+                val favorite = changedFavorites[media.id] ?: session.favorites.contains(media.id)
+                (line.getChildAt(2) as TextView).text = when {
+                    playing && favorite -> "★ ●"
+                    playing -> "●"
+                    favorite -> "★"
+                    else -> ""
+                }
+                line.background = StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_selected), shape(0xFF27495B.toInt(), settings.theme.highlight, 10))
+                    addState(intArrayOf(android.R.attr.state_pressed), shape(0xFF27495B.toInt(), Color.WHITE, 10))
+                    addState(intArrayOf(), shape(if (playing) 0xFF20434B.toInt() else 0xFF1A293A.toInt(), radius = 10))
+                }
+                return line
             }
         }
         list.adapter = adapter
-        fun updateScope() {
+
+        fun updateFilter(selectCurrent: Boolean = false) {
+            val query = search.text.toString().trim()
+            val numericQuery = query.toIntOrNull()
+            filtered = if (query.isBlank()) scope else scope.filter {
+                it.title.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true) ||
+                    (numericQuery != null && numericQuery == (scopeNumbers[it.id] ?: -2) + 1)
+            }
+            countLabel.text = "${filtered.size} kanal"
+            adapter.notifyDataSetChanged()
+            list.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
+            empty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+            val selected = if (selectCurrent && query.isBlank()) filtered.indexOfFirst { it.id == current.id } else 0
+            val index = selected.coerceAtLeast(0)
+            if (filtered.isNotEmpty()) {
+                list.setSelection(index)
+                preview(filtered[index])
+            } else {
+                // Keep the current programme visible when a search has no matches.
+                preview(current)
+            }
+        }
+
+        changeScope = { index ->
+            displayedScope = index
+            chips.forEachIndexed { i, chip -> chip.isSelected = i == displayedScope }
             scope = when (displayedScope) {
                 1 -> all
                 2 -> all.filter { it.category == current.category }
                 3 -> all.filter { changedFavorites[it.id] ?: session.favorites.contains(it.id) }
-                4 -> {
-                    val byId = all.associateBy { it.id }
-                    (records.values.toList().asReversed().map { it.media.id } + session.recentChannelIds)
-                        .distinct().mapNotNull { byId[it] }
-                }
+                4 -> (listOf(current.id) + records.values.toList().asReversed().map { it.media.id } + session.recentChannelIds)
+                    .distinct().mapNotNull { allById[it] }
                 else -> initial
             }
             scopeNumbers = scope.withIndex().associate { it.value.id to it.index }
-            val query = search.text.toString().trim()
-            filtered = if (query.isBlank()) scope else scope.filter {
-                it.title.contains(query, ignoreCase = true) || it.category.contains(query, ignoreCase = true)
-            }
-            adapter.notifyDataSetChanged()
-            val index = filtered.indexOfFirst { it.id == current.id }
-            if (index >= 0 && query.isBlank()) list.setSelection(index)
+            updateFilter(true)
         }
-        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateFilter() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        search.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                    ?.hideSoftInputFromWindow(search.windowToken, 0)
+                if (filtered.isNotEmpty()) list.requestFocus()
+                true
+            } else false
+        }
+        list.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                displayedScope = position
-                updateScope()
+                filtered.getOrNull(position)?.let { preview(it) }
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
-        search.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { updateScope() }
-            override fun afterTextChanged(s: Editable?) {}
-        })
         list.setOnItemClickListener { _, _, position, _ ->
             val target = filtered.getOrNull(position) ?: return@setOnItemClickListener
             playlist = scope
             activeDialog?.dismiss()
             selectItem(target)
         }
-        openDialog(AlertDialog.Builder(this).setTitle("Kanallar")
-            .setView(container).setNegativeButton("Kapat", null))
-        updateScope()
-        if (isTv) list.requestFocus()
+        openDialog(AlertDialog.Builder(this).setView(container))
+        val dialog = activeDialog ?: return
+        panelDialog = dialog
+        styleGuidePanel(dialog, panelWidth, panelHeight)
+        // A callback can run while the dialog is first laid out; force the initial preview.
+        previewKey = null
+        changeScope(0)
+        if (filtered.isNotEmpty()) list.requestFocus()
+    }
+
+    private fun styleGuidePanel(dialog: AlertDialog, panelWidth: Int, panelHeight: Int) {
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setDimAmount(0f)
+            setGravity(Gravity.START or Gravity.CENTER_VERTICAL)
+            attributes = attributes.apply { x = dp(10) }
+            setLayout(panelWidth, panelHeight)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN or
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN)
+            decorView.systemUiVisibility = this@VlcPlaybackActivity.window.decorView.systemUiVisibility
+        }
+    }
+
+    private fun epgTime(timestamp: Long?, fallback: String): String =
+        timestamp?.let {
+            java.text.SimpleDateFormat("HH:mm", java.util.Locale("tr", "TR")).format(java.util.Date(it))
+        } ?: Regex("""[0-9]{1,2}:[0-9]{2}""").find(fallback)?.value.orEmpty()
+
+    private fun epgClock(program: EpgProgram): String = epgTime(program.startMs, program.startText)
+
+    // Cache and serialize guide lookups. Only the provider's existing EPG
+    // endpoint is used, even when the user quickly moves through channels.
+    private suspend fun playerEpg(media: Media): List<EpgProgram> = epgMutex.withLock {
+        val session = request ?: return@withLock emptyList<EpgProgram>()
+        if (!session.profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank())
+            return@withLock emptyList<EpgProgram>()
+        val now = SystemClock.elapsedRealtime()
+        playerEpgCache[media.id]?.takeIf { now - it.first in 0L..120000L }?.let { return@withLock it.second }
+        val programs = withContext(Dispatchers.IO) { catalog.epg(session.profile, media) }
+        playerEpgCache.remove(media.id)
+        playerEpgCache[media.id] = SystemClock.elapsedRealtime() to programs
+        while (playerEpgCache.size > 40) playerEpgCache.remove(playerEpgCache.keys.first())
+        programs
     }
 
     private fun clearChannelNumber() {
@@ -1054,35 +1314,90 @@ class VlcPlaybackActivity : AppCompatActivity() {
         }
     }
 
-    private fun showEpg() {
+    private fun showEpg(media: Media = current) {
         val session = request ?: return
-        val media = current
         if (!session.profile.xtream || media.kind != Kind.LIVE || media.streamId.isBlank()) {
             toast("Bu kaynaktan EPG bilgisi alınamıyor."); return
         }
-        val content = label("Programlar yükleniyor…", 15).apply {
-            setPadding(dp(16), dp(10), dp(16), dp(16))
+        val w = resources.displayMetrics.widthPixels
+        val h = resources.displayMetrics.heightPixels
+        val panelWidth = (w * if (isTv || w >= dp(760)) .45f else .65f).toInt()
+            .coerceAtLeast(dp(290)).coerceAtMost((w - dp(20)).coerceAtLeast(1)).coerceAtMost(dp(500))
+        val panelHeight = (h - dp(20)).coerceAtLeast(1)
+        val panel = col().apply {
+            background = shape(0xF5111D2B.toInt(), radius = 16)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            minimumHeight = (panelHeight - dp(2)).coerceAtLeast(0)
         }
-        val scroll = ScrollView(this).apply { addView(content) }
-        openDialog(AlertDialog.Builder(this).setTitle("Yayın rehberi · ${media.title}")
-            .setView(scroll).setNegativeButton("Kapat", null))
+        val header = row()
+        val headings = col()
+        headings.addView(label("Yayın rehberi", 22, Color.WHITE, true))
+        headings.addView(label(media.title, 13, settings.theme.highlight, true).apply {
+            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+        header.addView(headings, LinearLayout.LayoutParams(0, -2, 1f))
+        val close = label("×", 22, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER; isFocusable = true; isClickable = true
+            background = selector(round = true); contentDescription = "Rehberi kapat"
+            defaultFocusHighlightEnabledCompat()
+            setOnClickListener { activeDialog?.dismiss() }
+        }
+        header.addView(close, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginStart = dp(6) })
+        panel.addView(header)
+        val content = col()
+        content.addView(label("Programlar yükleniyor…", 14, 0xFFBDCADA.toInt()))
+        val scroll = ScrollView(this).apply {
+            isFocusable = true
+            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
+            isFillViewport = true
+            addView(content)
+        }
+        panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(12) })
+        openDialog(AlertDialog.Builder(this).setView(panel))
         val dialog = activeDialog ?: return
+        styleGuidePanel(dialog, panelWidth, panelHeight)
+        scroll.requestFocus()
         epgJob = lifecycleScope.launch {
             try {
-                val programs = withContext(Dispatchers.IO) { catalog.epg(session.profile, media) }
+                val programs = playerEpg(media)
                 if (activeDialog !== dialog || !dialog.isShowing || !foreground) return@launch
-                val formatter = java.text.SimpleDateFormat("dd MMM HH:mm", java.util.Locale("tr", "TR"))
-                content.text = if (programs.isEmpty()) "Sağlayıcı program bilgisi sunmuyor."
-                else programs.joinToString("\n\n") { program ->
-                    val start = program.startMs?.let { formatter.format(java.util.Date(it)) } ?: program.startText
-                    val end = program.endMs?.let { formatter.format(java.util.Date(it)) } ?: program.endText
-                    (if (program.isNow()) "● ŞİMDİ  " else "") + "$start – $end\n" +
-                        program.title + (if (program.description.isNotBlank()) "\n" + program.description.take(500) else "")
+                content.removeAllViews()
+                if (programs.isEmpty()) {
+                    content.addView(label("Sağlayıcı program bilgisi sunmuyor.", 14, 0xFFBDCADA.toInt()))
+                } else {
+                    val moment = System.currentTimeMillis()
+                    programs.forEach { program ->
+                        val isNow = program.isNow(moment)
+                        val box = col().apply {
+                            background = shape(if (isNow) 0xFF21454B.toInt() else 0xFF1A293A.toInt(),
+                                if (isNow) settings.theme.highlight else null, 10)
+                            setPadding(dp(10), dp(8), dp(10), dp(8))
+                        }
+                        val start = epgClock(program)
+                        val end = epgTime(program.endMs, program.endText)
+                        val range = listOf(start, end).filter { it.isNotBlank() }.joinToString(" – ")
+                        box.addView(label((if (isNow) "● ŞİMDİ  " else "") + range.ifBlank { "Saat belirtilmemiş" },
+                            12, if (isNow) settings.theme.highlight else 0xFFB9CBDC.toInt(), true))
+                        box.addView(label(program.title, 16, Color.WHITE, true))
+                        if (program.description.isNotBlank()) box.addView(
+                            label(program.description.take(500), 12, 0xFFB9CBDC.toInt()))
+                        program.progress(moment)?.let { value ->
+                            box.addView(ProgressBar(this@VlcPlaybackActivity, null,
+                                android.R.attr.progressBarStyleHorizontal).apply {
+                                max = 100; progress = value
+                                progressTintList = android.content.res.ColorStateList.valueOf(settings.theme.highlight)
+                            }, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(6) })
+                        }
+                        content.addView(box, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (activeDialog === dialog && dialog.isShowing) content.text = "Yayın rehberi yüklenemedi."
+                if (activeDialog === dialog && dialog.isShowing) {
+                    content.removeAllViews()
+                    content.addView(label("Yayın rehberi yüklenemedi.", 14, 0xFFBDCADA.toInt()))
+                }
             }
         }
     }
