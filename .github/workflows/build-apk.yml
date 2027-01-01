@@ -1,4 +1,4 @@
-name: Build Neo IPTV 5.6 APK
+name: Build Neo IPTV 5.7 APK
 
 on:
   push:
@@ -48,7 +48,7 @@ jobs:
           for p in root.rglob("*.kt"):
               text = p.read_text(encoding="utf-8")
               if "import androidx.media3." in text:
-                  raise SystemExit(f"Eski Media3 dosyasi kalmis: {p}. 5.6 dosyasiyla degistirin.")
+                  raise SystemExit(f"Eski Media3 dosyasi kalmis: {p}. 5.7 dosyasiyla degistirin.")
           manifest = (root / "AndroidManifest.xml").read_text()
           if "MultiScreenActivity" in manifest:
               raise SystemExit("Eski MultiScreenActivity manifestten kaldirilmali.")
@@ -86,10 +86,10 @@ jobs:
                   if entry.startswith("classes") and entry.endswith(".dex"):
                       if b"Landroidx/media3/exoplayer/" in z.read(entry):
                           raise SystemExit("Unexpected ExoPlayer code in APK")
-          print(f"NEO IPTV 5.6 APK size: {apk.stat().st_size / 1024**2:.2f} MiB")
+          print(f"NEO IPTV 5.7 APK size: {apk.stat().st_size / 1024**2:.2f} MiB")
           PYAPK
       - uses: actions/upload-artifact@v4
         with:
-          name: Neo-IPTV-5.6-APK
+          name: Neo-IPTV-5.7-APK
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
