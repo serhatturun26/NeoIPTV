@@ -24,28 +24,12 @@ enum class NeoTheme(
 
 enum class NeoBuffer(
     val label: String,
-    val minMs: Int,
-    val maxMs: Int,
     val startMs: Int,
-    val rebufferMs: Int,
     val stallMs: Long
 ) {
-    FAST("Hızlı", 8000, 20000, 1000, 2000, 25000L),
-    BALANCED("Dengeli", 15000, 35000, 1500, 3000, 35000L),
-    STABLE("Kararlı", 30000, 60000, 2500, 5000, 45000L)
-}
-
-enum class NeoDecoder(val label: String, val shortLabel: String) {
-    AUTO("Otomatik", "Otomatik"),
-    STANDARD("Standart (donanım öncelikli)", "Standart"),
-    COMPATIBLE("Uyumlu (senkron decoder)", "Uyum"),
-    SOFTWARE("Yazılım öncelikli", "Yazılım öncelikli")
-}
-
-enum class NeoEngine(val label: String, val shortLabel: String) {
-    AUTO("Otomatik (ExoPlayer → LibVLC)", "Otomatik"),
-    EXO("ExoPlayer", "ExoPlayer"),
-    VLC("LibVLC", "LibVLC")
+    FAST("Hızlı", 1000, 25000L),
+    BALANCED("Dengeli", 1500, 35000L),
+    STABLE("Kararlı", 2500, 45000L)
 }
 
 enum class NeoVlcOutput(val label: String) {
@@ -67,11 +51,6 @@ class NeoSettings(context: Context) {
             ?: NeoBuffer.BALANCED
         set(value) { prefs.edit().putString("buffer", value.name).apply() }
 
-    var engine: NeoEngine
-        get() = NeoEngine.values().firstOrNull { it.name == prefs.getString("playback_engine", "") }
-            ?: NeoEngine.AUTO
-        set(value) { prefs.edit().putString("playback_engine", value.name).apply() }
-
     var vlcOutput: NeoVlcOutput
         get() = NeoVlcOutput.values().firstOrNull { it.name == prefs.getString("vlc_video_output", "") }
             ?: NeoVlcOutput.AUTO
@@ -80,11 +59,6 @@ class NeoSettings(context: Context) {
     var vlcHardware: Boolean
         get() = prefs.getBoolean("vlc_hardware", false)
         set(value) { prefs.edit().putBoolean("vlc_hardware", value).apply() }
-
-    var decoder: NeoDecoder
-        get() = NeoDecoder.values().firstOrNull { it.name == prefs.getString("decoder_mode", "") }
-            ?: NeoDecoder.AUTO
-        set(value) { prefs.edit().putString("decoder_mode", value.name).apply() }
 
     var autoReconnect: Boolean
         get() = prefs.getBoolean("auto_reconnect", true)
