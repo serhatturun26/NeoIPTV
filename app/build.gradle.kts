@@ -13,8 +13,8 @@ android {
         applicationId = "com.neoiptv.player"
         minSdk = 23
         targetSdk = 34
-        versionCode = 28
-        versionName = "5.5"
+        versionCode = 29
+        versionName = "5.6"
         manifestPlaceholders["neoLabel"] = "NEO IPTV"
         // One APK for 32-bit/64-bit ARM phones and TV boxes, no unused x86 libraries.
         // Optional universal build: gradle assembleDebug -PneoUniversalAbi=true
