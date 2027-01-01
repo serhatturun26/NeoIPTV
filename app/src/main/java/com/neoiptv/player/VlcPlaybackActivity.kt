@@ -124,6 +124,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private lateinit var favorite: TextView
     private lateinit var playButton: TextView
     private lateinit var timeLabel: TextView
+    private lateinit var elapsedLabel: TextView
     private lateinit var seek: SeekBar
     private var nextButton: TextView? = null
     private var activeDialog: AlertDialog? = null
@@ -210,36 +211,48 @@ class VlcPlaybackActivity : AppCompatActivity() {
             if (bold) setTypeface(typeface, Typeface.BOLD)
         }
 
-    private fun shape(color: Int, stroke: Int? = null) = GradientDrawable().apply {
-        setColor(color); cornerRadius = dp(12).toFloat()
+    private fun shape(color: Int, stroke: Int? = null, radius: Int = 12) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat()
         stroke?.let { setStroke(dp(2), it) }
     }
-    private fun selector(primary: Boolean = false) = StateListDrawable().apply {
-        addState(intArrayOf(android.R.attr.state_focused), shape(settings.theme.accent, Color.WHITE))
-        addState(intArrayOf(android.R.attr.state_pressed), shape(settings.theme.accent, settings.theme.highlight))
-        addState(intArrayOf(), shape(if (primary) settings.theme.accent else 0xE5222B40.toInt()))
+
+    // Small pill controls rather than the full-width rectangular buttons.
+    private fun selector(primary: Boolean = false, round: Boolean = false) = StateListDrawable().apply {
+        val radius = if (round) 50 else 22
+        addState(intArrayOf(-android.R.attr.state_enabled), shape(0x66303A48, radius = radius))
+        addState(intArrayOf(android.R.attr.state_focused), shape(settings.theme.accent, Color.WHITE, radius))
+        addState(intArrayOf(android.R.attr.state_pressed), shape(settings.theme.accent, settings.theme.highlight, radius))
+        addState(intArrayOf(), shape(if (primary) settings.theme.accent else 0xCC253447.toInt(), radius = radius))
     }
-    private fun button(text: String, description: String, primary: Boolean = false, action: () -> Unit) =
-        label(text, if (isTv) 16 else 13, Color.WHITE, true).apply {
-            gravity = Gravity.CENTER; minHeight = dp(if (isTv) 48 else 42); minWidth = dp(44)
-            setPadding(dp(7), dp(5), dp(7), dp(5))
-            background = selector(primary); isFocusable = true; isClickable = true
+
+    private fun button(text: String, description: String, primary: Boolean = false,
+                       round: Boolean = false, action: () -> Unit) =
+        label(text, if (round) 19 else if (isTv) 14 else 12, Color.WHITE, true).apply {
+            gravity = Gravity.CENTER
+            minHeight = dp(44); minWidth = dp(44)
+            setPadding(dp(if (round) 0 else 9), 0, dp(if (round) 0 else 9), 0)
+            maxLines = 1
+            background = selector(primary, round)
+            isFocusable = true; isClickable = true
+            defaultFocusHighlightEnabledCompat()
             contentDescription = description
             setOnClickListener { showControls(false); action() }
             setOnFocusChangeListener { _, focused -> if (focused) scheduleHide() }
         }
-    private fun item(parent: LinearLayout, v: View, weight: Float = 1f, last: Boolean = false) {
-        parent.addView(v, LinearLayout.LayoutParams(0, -2, weight).apply { if (!last) marginEnd = dp(6) })
+
+    private fun addControl(parent: LinearLayout, view: View, round: Boolean = false, last: Boolean = false) {
+        parent.addView(view, LinearLayout.LayoutParams(
+            if (round) dp(44) else -2, dp(44)
+        ).apply { if (!last) marginEnd = dp(5) })
+    }
+
+    private fun controlSpacer(parent: LinearLayout) {
+        parent.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
     }
 
     private fun View.defaultFocusHighlightEnabledCompat() {
         if (android.os.Build.VERSION.SDK_INT >= 26) setDefaultFocusHighlightEnabled(false)
     }
-
-    private fun fade(topSide: Boolean) = GradientDrawable(
-        if (topSide) GradientDrawable.Orientation.TOP_BOTTOM else GradientDrawable.Orientation.BOTTOM_TOP,
-        intArrayOf(0xF0121727.toInt(), 0xC0121727.toInt(), Color.TRANSPARENT)
-    )
 
     private fun makeUi() {
         val frame = FrameLayout(this).apply {
@@ -256,54 +269,76 @@ class VlcPlaybackActivity : AppCompatActivity() {
             defaultFocusHighlightEnabledCompat()
         }
         frame.addView(videoHost, FrameLayout.LayoutParams(-1, -1))
+        val screenWidth = resources.configuration.screenWidthDp
+        val wide = screenWidth >= 680
+        val side = dp(if (isTv) 20 else 10)
+        val showArtwork = screenWidth >= 540
         top = col().apply {
-            background = fade(true)
-            val m = dp(if (isTv) 23 else 12)
-            setPadding(m, dp(12), m, dp(12))
+            // No full-width opaque header: leave just the two floating buttons.
+            setPadding(side, dp(12), side, 0)
         }
         val header = row()
-        header.addView(button("‹ Geri", "Listeye dön") { finishPlayback() })
-        header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        favorite = button("☆", "Favoriler") { toggleFavorite() }
-        header.addView(favorite)
+        addControl(header, button("‹ Geri", "Listeye dön") { finishPlayback() })
+        controlSpacer(header)
+        favorite = button("☆", "Favoriler", round = true) { toggleFavorite() }
+        addControl(header, favorite, round = true, last = true)
         top.addView(header)
         frame.addView(top, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
 
-        // A compact content strip, entirely inside the bottom controls.
-        // Do not add any full-screen overlay over the working video surface.
+        // A shallow, floating panel. Artwork spans the entire panel height;
+        // title, seek bar and ONE row of compact controls are on its right.
+        // Its height is wrap_content, never a full-screen overlay.
         bottom = col().apply {
-            background = fade(false)
-            val m = dp(if (isTv) 23 else 12)
-            setPadding(m, dp(20), m, dp(12))
+            background = shape(0xDD101A27.toInt(), radius = 16)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
         }
-        val details = row()
+        val content = row()
         artworkView = ImageView(this).apply {
             scaleType = if (current.kind == Kind.LIVE) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
-            background = shape(0xCC182838.toInt())
+            background = shape(0xCC182838.toInt(), radius = 9)
             clipToOutline = true
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             visibility = View.GONE
         }
-        details.addView(artworkView, LinearLayout.LayoutParams(
-            dp(if (isTv) 50 else 40), dp(if (isTv) 66 else 52)
-        ).apply { marginEnd = dp(10) })
-        val titles = col()
-        title = label("", if (isTv) 21 else 17, Color.WHITE, true).apply {
+        content.addView(artworkView, LinearLayout.LayoutParams(
+            dp(if (wide) 76 else 56), dp(if (wide) 104 else 78)
+        ).apply { marginEnd = dp(12) })
+        // Very narrow landscape screens get all controls, without the optional poster.
+        artworkView.tag = showArtwork
+        val controls = col()
+        controls.gravity = Gravity.CENTER_VERTICAL
+        title = label("", if (wide) 19 else 16, Color.WHITE, true).apply {
             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
         }
+        controls.addView(title, LinearLayout.LayoutParams(-1, -2))
+        val detailRow = row()
         contentDetail = label("", 12, settings.theme.highlight, true).apply {
             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        status = label("Bağlanıyor…", 12, 0xFFD9E3EF.toInt()).apply { maxLines = 2 }
-        titles.addView(title)
-        titles.addView(contentDetail)
-        titles.addView(status)
-        details.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
-        bottom.addView(details)
-        timeLabel = label("", 12, 0xFFCFD7E5.toInt()).apply { gravity = Gravity.END }
+        status = label("Bağlanıyor…", 11, 0xFFD9E3EF.toInt()).apply {
+            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+            gravity = Gravity.END
+        }
+        detailRow.addView(contentDetail, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+        detailRow.addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+        controls.addView(detailRow, LinearLayout.LayoutParams(-1, -2))
+
+        elapsedLabel = label("00:00", 11, 0xFFD9E3EF.toInt(), true)
+        timeLabel = label("--:--", 11, 0xFFD9E3EF.toInt(), true).apply { gravity = Gravity.END }
         seek = SeekBar(this).apply {
-            max = 1000; progressTintList = android.content.res.ColorStateList.valueOf(settings.theme.highlight)
+            max = 1000
+            progressTintList = android.content.res.ColorStateList.valueOf(settings.theme.highlight)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0x664D6175)
             thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+            thumb = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setSize(dp(12), dp(12))
+                setColor(Color.WHITE)
+            }
+            thumbOffset = dp(6)
+            setPadding(dp(10), 0, dp(10), 0)
+            contentDescription = "Oynatma konumu"
+            setOnFocusChangeListener { _, focused -> if (focused) scheduleHide() }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onStartTrackingTouch(bar: SeekBar) {
                     dragging = true; handler.removeCallbacks(hideTask)
@@ -314,40 +349,55 @@ class VlcPlaybackActivity : AppCompatActivity() {
                 override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
                     if (!dragging) seekFraction(progress)
-                    else timeLabel.text = formatTime((lastKnownDuration * progress / 1000L).coerceAtLeast(0L)) +
-                        " / " + formatTime(lastKnownDuration)
+                    else elapsedLabel.text = formatTime((lastKnownDuration * progress / 1000L).coerceAtLeast(0L))
                 }
             })
         }
         if (current.kind != Kind.LIVE) {
-            bottom.addView(timeLabel); bottom.addView(seek)
+            val timeline = row()
+            timeline.addView(elapsedLabel)
+            timeline.addView(seek, LinearLayout.LayoutParams(0, dp(30), 1f))
+            timeline.addView(timeLabel)
+            controls.addView(timeline, LinearLayout.LayoutParams(-1, -2))
         }
-        val transport = row()
-        if (current.kind == Kind.LIVE) {
-            item(transport, button("‹", "Önceki kanal") { changeItem(-1) })
-            playButton = button("Kanallar", "Kanal listesini aç", true) { channelDialog() }
-            item(transport, playButton, 2f)
-            item(transport, button("›", "Sonraki kanal") { changeItem(1) })
-            item(transport, button("Yenile", "Yayını yenile") { restartCurrent() }, last = true)
-        } else {
-            item(transport, button("−10 sn", "On saniye geri") { seekRelative(-10000L) })
-            playButton = button("Ⅱ", "Oynat veya duraklat", true) { togglePause() }
-            item(transport, playButton, 1.4f)
-            item(transport, button("+10 sn", "On saniye ileri") { seekRelative(10000L) }, last = current.kind != Kind.EPISODE)
-            if (current.kind == Kind.EPISODE) {
-                nextButton = button("Sonraki ▶", "Sonraki bölüm") { changeItem(1) }
-                item(transport, nextButton!!, last = true)
-            }
-        }
-        bottom.addView(transport)
+
         val actions = row()
-        item(actions, button("Ses", "Ses parçası") { tracks(false) })
-        item(actions, button("Altyazı", "Altyazı parçası") { tracks(true) })
-        if (current.kind != Kind.LIVE) item(actions, button("Yenile", "Yayını yenile") { restartCurrent() })
-        if (current.kind == Kind.LIVE) item(actions, button("Rehber", "Yayın rehberi") { showEpg() })
-        item(actions, button("Ayarlar", "Oynatma ayarları") { playbackSettingsDialog() }, last = true)
-        bottom.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
-        frame.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        // Auxiliary controls bookend the compact, central transport group.
+        addControl(actions, button(if (wide) "Ayarlar" else "⚙", "Oynatma ayarları") { playbackSettingsDialog() })
+        if (wide) {
+            addControl(actions, button("Yenile", "Yayını yenile") { restartCurrent() })
+            if (current.kind == Kind.LIVE)
+                addControl(actions, button("Rehber", "Yayın rehberi") { showEpg() })
+        }
+        controlSpacer(actions)
+        if (current.kind == Kind.LIVE) {
+            addControl(actions, button("‹", "Önceki kanal", round = true) { changeItem(-1) }, round = true)
+            playButton = button(if (wide) "Kanallar" else "TV", "Kanal listesini aç", true) { channelDialog() }
+            addControl(actions, playButton)
+            addControl(actions, button("›", "Sonraki kanal", round = true) { changeItem(1) }, round = true)
+        } else {
+            addControl(actions, button("−10", "On saniye geri", round = true) { seekRelative(-10000L) }, round = true)
+            playButton = button("Ⅱ", "Oynat veya duraklat", primary = true, round = true) { togglePause() }
+            addControl(actions, playButton, round = true)
+            addControl(actions, button("+10", "On saniye ileri", round = true) { seekRelative(10000L) }, round = true)
+        }
+        controlSpacer(actions)
+        if (screenWidth >= 440) {
+            addControl(actions, button("Ses", "Ses parçası") { tracks(false) })
+            addControl(actions, button(if (wide) "Altyazı" else "CC", "Altyazı parçası") { tracks(true) },
+                last = current.kind != Kind.EPISODE)
+        }
+        if (current.kind == Kind.EPISODE) {
+            nextButton = button(if (wide) "Sonraki ›" else "›", "Sonraki bölüm") { changeItem(1) }
+            addControl(actions, nextButton!!, last = true)
+        }
+        // On small screens the hidden shortcuts remain in Oynatma ayarları.
+        controls.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(3) })
+        content.addView(controls, LinearLayout.LayoutParams(0, -2, 1f))
+        bottom.addView(content, LinearLayout.LayoutParams(-1, -2))
+        frame.addView(bottom, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+            leftMargin = side; rightMargin = side; bottomMargin = dp(10)
+        })
         setContentView(frame)
         refreshLabels()
         showControls()
@@ -381,7 +431,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
         artworkJob?.cancel()
         artworkView.setImageDrawable(null)
         artworkView.visibility = View.GONE
-        if (address.isBlank()) return
+        if (address.isBlank() || artworkView.tag != true) return
         artworkJob = lifecycleScope.launch {
             val bitmap = withContext(Dispatchers.IO) {
                 val bytes = ArtworkStore.read(applicationContext, address) ?: return@withContext null
@@ -478,7 +528,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
         val timeout = Runnable {
             if (generation == startGeneration && video === layout && player == null && !exiting) {
                 clearLayoutWait()
-                fail("Görüntü hazırlanamadı • Ayarlar veya Yenile")
+                fail("Görüntü hazırlanamadı • Ayarlardan yenile")
             }
         }
         layoutTimeout = timeout
@@ -529,7 +579,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
                                 p.setAspectRatio(if (aspectWide) "16:9" else null)
                                 p.setScale(0f)
                             }
-                            status.text = if (current.kind == Kind.LIVE) "● CANLI" else "Oynatılıyor"
+                            status.text = if (current.kind == Kind.LIVE) "● CANLI" else ""
                             if (firstStart && voutCount <= 0) videoCheckAt = SystemClock.elapsedRealtime() + 9000L
                             seekDeadline = SystemClock.elapsedRealtime() + 15000L
                             applyPendingSeek(p)
@@ -545,7 +595,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
                                 videoCheckAt = 0L
                                 if (videoWarning) {
                                     videoWarning = false
-                                    status.text = if (current.kind == Kind.LIVE) "● CANLI" else "Oynatılıyor"
+                                    status.text = if (current.kind == Kind.LIVE) "● CANLI" else ""
                                     scheduleHide()
                                 }
                             } else if (started && !completed && !failed && !videoWarning) {
@@ -575,7 +625,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
             }
             p.play()
         } catch (_: Exception) {
-            releaseEngine(); fail("Yayın başlatılamadı. Ayarlar veya Yenile ile tekrar dene.")
+            releaseEngine(); fail("Yayın başlatılamadı. Ayarlardan yayını yenilemeyi dene.")
         } catch (_: LinkageError) {
             releaseEngine(); fail("Bu cihazda oynatma başlatılamadı.")
         }
@@ -679,7 +729,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
         snapshot()
         val position = if (current.kind == Kind.LIVE) 0L else lastKnownPosition
         if (!settings.autoReconnect || !foreground || !shouldPlay || retryCount >= 3) {
-            fail("$reason • Yenile ile tekrar dene.")
+            fail("$reason • Ayarlardan yeniden dene.")
             return
         }
         retryCount++
@@ -771,8 +821,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
         if (!dragging && seekable) {
             seek.progress = (lastKnownPosition.toDouble() / lastKnownDuration * 1000.0).toInt().coerceIn(0, 1000)
         }
-        if (!dragging) timeLabel.text = formatTime(lastKnownPosition) +
-            if (lastKnownDuration > 0) " / " + formatTime(lastKnownDuration) else ""
+        if (!dragging) elapsedLabel.text = formatTime(lastKnownPosition)
+        timeLabel.text = if (lastKnownDuration > 0) formatTime(lastKnownDuration) else "--:--"
         playButton.text = if (p?.isPlaying == true) "Ⅱ" else "▶"
     }
     private fun formatTime(ms: Long): String {
@@ -953,9 +1003,9 @@ class VlcPlaybackActivity : AppCompatActivity() {
         val target = number?.let { playlist.getOrNull(it - 1) }
         if (target == null) {
             toast("Bu numarada kanal bulunamadı.")
-            status.text = if (failed) "Yenile ile tekrar dene." else "● CANLI"
+            status.text = if (failed) "Ayarlardan yeniden dene." else "● CANLI"
         } else if (target.id == current.id) {
-            status.text = if (failed) "Yenile ile tekrar dene." else "● CANLI"
+            status.text = if (failed) "Ayarlardan yeniden dene." else "● CANLI"
         } else selectItem(target)
         scheduleHide()
     }
@@ -1054,9 +1104,11 @@ class VlcPlaybackActivity : AppCompatActivity() {
             }.setNegativeButton("Kapat", null))
     }
     private fun playbackSettingsDialog() {
+        val options = mutableListOf("Görüntü oranı", "Görüntü uyumluluğu", "Donanım hızlandırma",
+            "Görüntü parçası", "Görüntü bilgisi", "Yayını yenile", "Ses", "Altyazı")
+        if (current.kind == Kind.LIVE) options.add("TV rehberi")
         openDialog(AlertDialog.Builder(this).setTitle("Oynatma ayarları")
-            .setItems(arrayOf("Görüntü oranı", "Görüntü uyumluluğu", "Donanım hızlandırma",
-                "Görüntü parçası", "Görüntü bilgisi", "Yayını yenile")) { d, index ->
+            .setItems(options.toTypedArray()) { d, index ->
                 d.dismiss()
                 when (index) {
                     0 -> changeAspect()
@@ -1065,6 +1117,9 @@ class VlcPlaybackActivity : AppCompatActivity() {
                     3 -> videoTracks()
                     4 -> videoInfo()
                     5 -> restartCurrent()
+                    6 -> tracks(false)
+                    7 -> tracks(true)
+                    8 -> showEpg()
                 }
             }.setNegativeButton("Kapat", null))
     }
