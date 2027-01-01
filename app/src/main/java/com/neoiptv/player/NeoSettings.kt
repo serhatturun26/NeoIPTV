@@ -62,7 +62,7 @@ class NeoSettings(context: Context) {
         set(value) { prefs.edit().putBoolean("vlc_texture_compatibility", value).apply() }
 
     var vlcHardware: Boolean
-        get() = prefs.getBoolean("vlc_hardware", false)
+        get() = prefs.getBoolean("vlc_hardware", true)
         set(value) { prefs.edit().putBoolean("vlc_hardware", value).apply() }
 
     var autoReconnect: Boolean
