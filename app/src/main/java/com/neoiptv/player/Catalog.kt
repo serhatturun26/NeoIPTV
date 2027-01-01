@@ -72,18 +72,26 @@ data class Media(
     val detail: String = "",
     val hls: Boolean = false,
     val metadata: MovieInfo? = null,
-    val episode: EpisodeLink? = null
+    val episode: EpisodeLink? = null,
+    val epgId: String = "",
+    val epgName: String = "",
+    val epgUrl: String = ""
 ) {
     fun json() = JSONObject().put("id", id).put("title", title).put("kind", kind.name)
         .put("category", category).put("image", image).put("url", url)
         .put("streamId", streamId).put("detail", detail).put("hls", hls)
-        .apply { metadata?.let { put("metadata", it.json()) }; episode?.let { put("episode", it.json()) } }
+        .apply { metadata?.let { put("metadata", it.json()) }; episode?.let { put("episode", it.json()) }
+            if (epgId.isNotBlank()) put("epgId", epgId)
+            if (epgName.isNotBlank()) put("epgName", epgName)
+            if (epgUrl.isNotBlank()) put("epgUrl", epgUrl)
+        }
     companion object {
         fun from(j: JSONObject) = Media(j.getString("id"), j.getString("title"),
             Kind.valueOf(j.getString("kind")), j.optString("category", "Genel"), j.optString("image"),
             j.optString("url"), j.optString("streamId"), j.optString("detail"), j.optBoolean("hls"),
             j.optJSONObject("metadata")?.let { MovieInfo.from(it) },
-            j.optJSONObject("episode")?.let { EpisodeLink.from(it) })
+            j.optJSONObject("episode")?.let { EpisodeLink.from(it) },
+            j.optString("epgId"), j.optString("epgName"), j.optString("epgUrl"))
     }
 }
 
@@ -444,6 +452,21 @@ class Catalog {
         var image = ""
         var movieMetadata = JSONObject()
         val attributePattern = Regex("""([A-Za-z0-9_-]+)\s*=\s*(?:"([^"]*)"|([^\s,]+))""")
+        fun attrsOf(line: String): Map<String, String> = attributePattern.findAll(line).associate { match ->
+            match.groupValues[1].lowercase(Locale.ROOT) to
+                (match.groups[2]?.value ?: match.groupValues[3])
+        }
+        fun guideUrl(attrs: Map<String, String>): String = sequenceOf("url-tvg", "x-tvg-url", "tvg-url")
+            .flatMap { attrs[it].orEmpty().split(',').asSequence() }
+            .mapNotNull { base.resolve(it.trim())?.takeIf { u ->
+                it.isNotBlank() && u.username.isEmpty() && u.password.isEmpty()
+            } }.firstOrNull()?.toString().orEmpty()
+        val headerGuide = guideUrl(attrsOf(text.lineSequence().firstOrNull {
+            it.trim().startsWith("#EXTM3U", true)
+        }.orEmpty()))
+        var epgId = ""
+        var epgName = ""
+        var epgUrl = headerGuide
         val attributes = listOf("plot", "description", "overview", "tvg-description",
             "genre", "tvg-genre", "year", "releasedate", "release_date", "releaseDate",
             "first_air_date", "firstAirDate", "air_date", "duration",
@@ -463,10 +486,10 @@ class Catalog {
                     }
                     title = if (split >= 0) line.substring(split + 1).trim() else ""
                     val prefix = if (split >= 0) line.substring(0, split) else line
-                    val attrs = attributePattern.findAll(prefix).associate { match ->
-                        match.groupValues[1].lowercase(Locale.ROOT) to
-                            (match.groups[2]?.value ?: match.groupValues[3])
-                    }
+                    val attrs = attrsOf(prefix)
+                    epgId = attrs["tvg-id"].orEmpty().trim()
+                    epgName = attrs["tvg-name"].orEmpty().trim()
+                    epgUrl = guideUrl(attrs).ifBlank { headerGuide }
                     category = attrs["group-title"].orEmpty().ifBlank { "Genel" }
                     image = attrs["tvg-logo"].orEmpty()
                     movieMetadata = JSONObject()
@@ -500,9 +523,13 @@ class Catalog {
                             else null
                         result.add(Media("${source.id}:M3U:$hash", label, kind, category,
                             poster, url.toString(), detail = metadata?.plot.orEmpty(),
-                            hls = url.encodedPath.endsWith(".m3u8", true), metadata = metadata))
+                            hls = url.encodedPath.endsWith(".m3u8", true), metadata = metadata,
+                            epgId = if (kind == Kind.LIVE) epgId else "",
+                            epgName = if (kind == Kind.LIVE) epgName else "",
+                            epgUrl = if (kind == Kind.LIVE) epgUrl else ""))
                     }
                     title = ""; category = "Genel"; image = ""; movieMetadata = JSONObject()
+                    epgId = ""; epgName = ""; epgUrl = headerGuide
                 }
             }
         }
@@ -510,8 +537,10 @@ class Catalog {
     }
 
     fun epg(source: Source, media: Media): List<EpgProgram> {
-        if (!source.xtream || media.streamId.isBlank()) return emptyList()
-        val root = JSONObject(api(source, "get_short_epg", "stream_id" to media.streamId, "limit" to "12"))
+        if (media.kind != Kind.LIVE || !media.id.startsWith(source.id + ":")) return emptyList()
+        if (!source.xtream) return XmlTvGuide.programs(source, media, client)
+        if (media.streamId.isBlank()) return emptyList()
+        val root = JSONObject(api(source, "get_short_epg", "stream_id" to media.streamId, "limit" to "32"))
         fun decode(value: String): String {
             if (value.isBlank()) return ""
             return runCatching {
