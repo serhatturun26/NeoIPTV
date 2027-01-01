@@ -14,6 +14,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -109,7 +110,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
     private var videoCheckAt = 0L
     private var checkedVideoTrack = false
     private var videoWarning = false
-    private lateinit var touchLayer: View
+    private lateinit var playerRoot: FrameLayout
     private lateinit var top: LinearLayout
     private lateinit var bottom: LinearLayout
     private lateinit var title: TextView
@@ -236,20 +237,20 @@ class VlcPlaybackActivity : AppCompatActivity() {
     )
 
     private fun makeUi() {
-        val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        videoHost = FrameLayout(this).apply {
-            isFocusable = false
+        val frame = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
+            defaultFocusHighlightEnabledCompat()
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        playerRoot = frame
+        // Video is the first child. No full-screen transparent touch/focus view
+        // above it: some TV box GPU drivers render black in undrawn regions.
+        videoHost = FrameLayout(this).apply {
+            setOnClickListener { if (hidden) showControls() else hideControls() }
+            isFocusable = false
+            defaultFocusHighlightEnabledCompat()
         }
         frame.addView(videoHost, FrameLayout.LayoutParams(-1, -1))
-        touchLayer = View(this).apply {
-            isFocusable = true; isClickable = true
-            setBackgroundColor(Color.TRANSPARENT)
-            defaultFocusHighlightEnabledCompat()
-            contentDescription = "Oynatıcı kontrolleri"
-            setOnClickListener { if (hidden) showControls() else hideControls() }
-        }
-        frame.addView(touchLayer, FrameLayout.LayoutParams(-1, -1))
         top = col().apply {
             background = fade(true)
             val m = dp(if (isTv) 23 else 12)
@@ -350,8 +351,11 @@ class VlcPlaybackActivity : AppCompatActivity() {
         if (!::top.isInitialized || exiting) return
         hidden = false
         top.visibility = View.VISIBLE; bottom.visibility = View.VISIBLE
-        if (isTv) touchLayer.isFocusable = false
-        if (isTv && focus) playButton.requestFocus()
+        playerRoot.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        if (isTv && (focus || playerRoot.isFocused)) playButton.requestFocus()
+        playerRoot.isFocusableInTouchMode = false
+        playerRoot.isFocusable = false
+        redrawVideo()
         scheduleHide()
     }
     private fun hideControls() {
@@ -359,8 +363,12 @@ class VlcPlaybackActivity : AppCompatActivity() {
         if (current.kind != Kind.LIVE && player?.isPlaying != true) return
         hidden = true
         top.visibility = View.GONE; bottom.visibility = View.GONE
-        touchLayer.isFocusable = true
-        if (isTv) touchLayer.requestFocus()
+        if (isTv) {
+            playerRoot.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            playerRoot.isFocusableInTouchMode = true
+            playerRoot.requestFocus()
+        }
+        redrawVideo()
     }
     private fun scheduleHide() {
         handler.removeCallbacks(hideTask)
@@ -389,7 +397,10 @@ class VlcPlaybackActivity : AppCompatActivity() {
         // Build a fresh surface hierarchy for each start. VLCVideoLayout contains
         // one-use ViewStubs; never reuse a hierarchy across output modes.
         val generation = startGeneration
-        val layout = VLCVideoLayout(this).apply { isFocusable = false }
+        val layout = VLCVideoLayout(this).apply {
+            isFocusable = false
+            defaultFocusHighlightEnabledCompat()
+        }
         video = layout
         videoHost.addView(layout, FrameLayout.LayoutParams(-1, -1))
         status.text = "${outputLabel()} hazırlanıyor…"
@@ -431,6 +442,9 @@ class VlcPlaybackActivity : AppCompatActivity() {
             player = p
             // Last argument is useTextureView, not hardware decoding.
             p.attachViews(layout, null, false, outputTexture)
+            // The helper inflates its own surface during attachViews.
+            // Keep the Activity hardware accelerated even with software decoding.
+            configureVideoLayer(layout)
             aspectWide = settings.pictureMode != 0
             val source = VlcMedia(core, Uri.parse(current.url))
             try {
@@ -451,6 +465,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
                             started = true; failed = false; completed = false
                             bufferingAt = 0L; stableSince = SystemClock.elapsedRealtime()
                             if (firstStart) runCatching {
+                                configureVideoLayer(layout)
                                 p.setAspectRatio(if (aspectWide) "16:9" else null)
                                 p.setScale(0f)
                             }
@@ -466,6 +481,7 @@ class VlcPlaybackActivity : AppCompatActivity() {
                         VlcPlayer.Event.Vout -> {
                             voutCount = event.getVoutCount().coerceAtLeast(0)
                             if (voutCount > 0) {
+                                configureVideoLayer(layout)
                                 videoCheckAt = 0L
                                 if (videoWarning) {
                                     videoWarning = false
@@ -505,7 +521,43 @@ class VlcPlaybackActivity : AppCompatActivity() {
         }
     }
 
-    private fun outputLabel() = if (outputTexture) "TextureView" else "SurfaceView"
+    // Repaint the existing surface hierarchy, without a second decoder or
+    // continuously rendering an invisible full-screen overlay.
+    private fun redrawVideo() {
+        video?.postInvalidateOnAnimation()
+        if (::videoHost.isInitialized) videoHost.postInvalidateOnAnimation()
+        if (::playerRoot.isInitialized) playerRoot.postInvalidateOnAnimation()
+    }
+
+    private fun textureCount(view: View, applyCompatibility: Boolean = false): Int {
+        if (view is TextureView) {
+            if (applyCompatibility) {
+                // False disables the opaque-content shortcut in HWUI.
+                // The normal opaque mode remains selectable.
+                view.setOpaque(!settings.vlcTextureCompatibility)
+                view.postInvalidateOnAnimation()
+            }
+            return 1
+        }
+        if (view !is ViewGroup) return 0
+        var count = 0
+        for (i in 0 until view.childCount)
+            count += textureCount(view.getChildAt(i), applyCompatibility)
+        return count
+    }
+
+    private fun configureVideoLayer(layout: VLCVideoLayout) {
+        if (video !== layout || !layout.isAttachedToWindow) return
+        // Only the root behind the video is black. The VLC layout and its
+        // host should not paint a second black background over the output.
+        layout.setBackgroundColor(Color.TRANSPARENT)
+        if (outputTexture) textureCount(layout, true)
+        redrawVideo()
+    }
+
+    private fun outputLabel() = if (outputTexture) {
+        if (settings.vlcTextureCompatibility) "TextureView Uyumlu" else "TextureView Standart"
+    } else "SurfaceView"
 
     // A created video output is not proof of visible frames. This watchdog can
     // detect a missing output; the manual output menu also covers black frames
@@ -961,7 +1013,8 @@ class VlcPlaybackActivity : AppCompatActivity() {
                 "Görüntü parçası seç",
                 "Görüntü oranı",
                 "Görüntü bilgisi",
-                "Görüntü yüzeyini yeniden başlat"
+                "Görüntü yüzeyini yeniden başlat",
+                "TextureView katman uyumluluğu: " + (if (settings.vlcTextureCompatibility) "Açık" else "Kapalı")
             )) { d, index ->
                 d.dismiss()
                 when (index) {
@@ -975,6 +1028,13 @@ class VlcPlaybackActivity : AppCompatActivity() {
                     4 -> changeAspect()
                     5 -> videoInfo()
                     6 -> { outputFallbackUsed = false; restartCurrent() }
+                    7 -> {
+                        settings.vlcTextureCompatibility = !settings.vlcTextureCompatibility
+                        settings.vlcOutput = NeoVlcOutput.TEXTURE
+                        outputTexture = true
+                        outputFallbackUsed = false
+                        restartCurrent()
+                    }
                 }
             }.setNegativeButton("Kapat", null))
     }
@@ -1009,7 +1069,10 @@ class VlcPlaybackActivity : AppCompatActivity() {
             "Decoder: ${if (pendingHardware) "Donanım açık" else "Yazılım"}\n" +
             "Görüntü parçası: $trackCount\n" +
             "Seçili parça: ${if (selected >= 0) selected.toString() else "Yok"}\n" +
-            "VLC görüntü çıkışı: $voutCount"
+            "VLC görüntü çıkışı: $voutCount\n" +
+            "TextureView sayısı: ${video?.let { textureCount(it) } ?: 0}\n" +
+            "Katman uyumluluğu: ${if (settings.vlcTextureCompatibility) "Açık" else "Kapalı"}\n" +
+            "Donanım hızlandırmalı pencere: ${if (playerRoot.isHardwareAccelerated) "Evet" else "Hayır"}"
         openDialog(AlertDialog.Builder(this).setTitle("Görüntü bilgisi")
             .setMessage(message).setPositiveButton("Kapat", null))
     }
