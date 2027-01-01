@@ -2172,7 +2172,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 ArtworkStore.read(applicationContext, address)?.let { decoded = decode(it) }
                 if (decoded == null) {
-                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/5.0").build())
+                    api.client.newCall(Request.Builder().url(url).header("User-Agent", "NeoIPTV/5.1").build())
                         .execute().use { response ->
                             val body = response.body ?: return@use
                             if (!response.isSuccessful || body.contentLength() > 3L * 1024 * 1024) return@use
@@ -2454,6 +2454,12 @@ class MainActivity : AppCompatActivity() {
                 settings.engine = values[it]
             }
         }
+        option("LibVLC görüntü çıkışı", settings.vlcOutput.label,
+            "Siyah ekran varsa TextureView ve SurfaceView arasında geçiş yap.") {
+            val values = NeoVlcOutput.values()
+            choices("LibVLC görüntü çıkışı", values.map { it.label }.toTypedArray(),
+                values.indexOf(settings.vlcOutput)) { settings.vlcOutput = values[it] }
+        }
         option("LibVLC donanım hızlandırma", if (settings.vlcHardware) "Açık" else "Kapalı",
             "Eski TV Box için kapalı önerilir. Otomatik codec geçişi yazılımla başlar.") {
             settings.vlcHardware = !settings.vlcHardware
@@ -2519,7 +2525,7 @@ class MainActivity : AppCompatActivity() {
             AlertDialog.Builder(this).setTitle("LibVLC lisansı").setMessage(notice)
                 .setPositiveButton("Kapat", null).show()
         }
-        add(inner, txt("NEO IPTV 5.0", 14, MUTED, true))
+        add(inner, txt("NEO IPTV 5.1", 14, MUTED, true))
     }
 
     private fun pinInput(title: String, onPin: (String) -> Unit) {
