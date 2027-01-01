@@ -69,7 +69,7 @@ class MainActivity : AppCompatActivity() {
     // do not require replacing this very large browsing file.
     private val appVersion: String by lazy {
         runCatching { packageManager.getPackageInfo(packageName, 0).versionName }
-            .getOrNull().orEmpty().ifBlank { "5.3" }
+            .getOrNull().orEmpty().ifBlank { "5.4" }
     }
     private val api = Catalog()
     private var pairDialog: AlertDialog? = null
@@ -2330,14 +2330,13 @@ class MainActivity : AppCompatActivity() {
         }
         gap(inner, 8)
         line(inner, "Oynatma", 18); gap(inner, 8)
-        add(inner, txt("Oynatma motoru: LibVLC", 14, LAVENDER, true), bottom = 9)
-        option("LibVLC görüntü çıkışı", settings.vlcOutput.label,
-            "Siyah ekran varsa TextureView ve SurfaceView arasında geçiş yap.") {
+        option("Görüntü uyumluluğu", settings.vlcOutput.label,
+            "Görüntü sorunu varsa mod 1 veya mod 2 seçilebilir.") {
             val values = NeoVlcOutput.values()
-            choices("LibVLC görüntü çıkışı", values.map { it.label }.toTypedArray(),
+            choices("Görüntü uyumluluğu", values.map { it.label }.toTypedArray(),
                 values.indexOf(settings.vlcOutput)) { settings.vlcOutput = values[it] }
         }
-        option("LibVLC donanım hızlandırma", if (settings.vlcHardware) "Açık" else "Kapalı",
+        option("Donanım hızlandırma", if (settings.vlcHardware) "Açık" else "Kapalı",
             "Siyah ekran veya takılma olursa açık/kapalı deneyebilirsin.") {
             settings.vlcHardware = !settings.vlcHardware
             render()
@@ -2388,11 +2387,11 @@ class MainActivity : AppCompatActivity() {
             add(inner, txt("Kategori kilitlemek için bir yayın hesabı ekle.", 13, MUTED))
         }
         gap(inner, 12)
-        option("Üçüncü taraf lisansları", "LibVLC") {
+        option("Üçüncü taraf lisansları", "Aç") {
             val notice = runCatching {
                 assets.open("libvlc-notice.txt").bufferedReader().use { it.readText() }
             }.getOrDefault("VideoLAN LibVLC · LGPL 2.1")
-            AlertDialog.Builder(this).setTitle("LibVLC lisansı").setMessage(notice)
+            AlertDialog.Builder(this).setTitle("Üçüncü taraf lisansları").setMessage(notice)
                 .setPositiveButton("Kapat", null).show()
         }
         add(inner, txt("NEO IPTV $appVersion", 14, MUTED, true))
