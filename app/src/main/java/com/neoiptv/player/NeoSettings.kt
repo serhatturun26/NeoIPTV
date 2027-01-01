@@ -33,9 +33,9 @@ enum class NeoBuffer(
 }
 
 enum class NeoVlcOutput(val label: String) {
-    AUTO("Otomatik (TextureView öncelikli)"),
-    TEXTURE("TextureView"),
-    SURFACE("SurfaceView")
+    AUTO("Otomatik (önerilen)"),
+    TEXTURE("Görüntü modu 1"),
+    SURFACE("Görüntü modu 2")
 }
 
 class NeoSettings(context: Context) {
