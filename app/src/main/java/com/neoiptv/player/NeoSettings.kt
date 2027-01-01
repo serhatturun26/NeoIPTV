@@ -56,6 +56,11 @@ class NeoSettings(context: Context) {
             ?: NeoVlcOutput.AUTO
         set(value) { prefs.edit().putString("vlc_video_output", value.name).apply() }
 
+    // Can be disabled for devices which require the normal opaque texture path.
+    var vlcTextureCompatibility: Boolean
+        get() = prefs.getBoolean("vlc_texture_compatibility", true)
+        set(value) { prefs.edit().putBoolean("vlc_texture_compatibility", value).apply() }
+
     var vlcHardware: Boolean
         get() = prefs.getBoolean("vlc_hardware", false)
         set(value) { prefs.edit().putBoolean("vlc_hardware", value).apply() }
